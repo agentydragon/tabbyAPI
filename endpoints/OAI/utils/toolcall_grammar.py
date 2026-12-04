@@ -4,13 +4,7 @@ import json
 
 from common.errors import GrammarParseError
 from endpoints.OAI.utils import tools as formats
-
-
-def excluding(*markers):
-    """A text lexeme cannot consume a delimiter, including its ordinary-token spelling."""
-    any_text = "/(?s:.*)/"
-    choices = " | ".join(json.dumps(marker) for marker in markers)
-    return f"{any_text} & ~({any_text} ({choices}) {any_text})"
+from endpoints.OAI.utils.toolcall_formats.common import excluding
 
 
 def tool_call_grammar(request, tool_format, single_id):

@@ -1,8 +1,13 @@
 import re
 import json
+from common.errors import GrammarParseError
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, coerce_param_value
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    coerce_param_value,
+    excluding,
+)
 
 """
 Qwen3.5 / Qwen3-Coder - pseudo-XML syntax
@@ -93,9 +98,6 @@ def parse_complete_frame(text, param_types):
 
 
 def call_grammar(functions):
-    from common.errors import GrammarParseError
-    from endpoints.OAI.utils.toolcall_grammar import excluding
-
     def tag_name(name):
         if not re.fullmatch(r"[^<>\s=]+", name):
             raise GrammarParseError(f"Cannot represent {name!r} as a Qwen tool tag.")
