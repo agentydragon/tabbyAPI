@@ -105,12 +105,12 @@ def make_request(**kwargs):
     return ChatCompletionRequest(**kwargs)
 
 
-async def run_collector(mc, params, streaming=True):
+async def run_collector(mc, params, streaming=True, start_in_reasoning=False):
     queue = asyncio.Queue() if streaming else None
     with patch.object(cc, "model") as mocked:
         mocked.container = mc
         result = await cc._chat_stream_collector(
-            0, queue, "req-1", "PROMPT", params, False, None, streaming, None
+            0, queue, "req-1", "PROMPT", params, start_in_reasoning, None, streaming, None
         )
     frames = []
     if queue is not None:
@@ -375,6 +375,42 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("<function=get_weather>", received[0])
                 else:
                     self.assertEqual(received, [None])
+
+    async def test_required_call_when_generation_stops_in_reasoning(self):
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        for stream in (False, True):
+            for choice in ("required", named, "auto"):
+                for finish in ("stop", "length"):
+                    with self.subTest(stream=stream, choice=choice, finish=finish):
+                        mc = make_mc(
+                            ["thinking only"],
+                            finish_reason=finish,
+                            eos_reason="stop_token" if finish == "stop" else "max_new_tokens",
+                            constrain_tool_calls=True,
+                            tokenizer=SimpleNamespace(single_id=lambda text: 42),
+                        )
+                        frames, result = await run_collector(
+                            mc, make_request(tool_choice=choice), stream, start_in_reasoning=True
+                        )
+                        terminal = frames[-1] if stream else result
+                        if choice != "auto" and finish == "stop":
+                            self.assertIsInstance(terminal, IncompleteToolCallError)
+                            self.assertEqual(terminal.eos_reason, "stop_token")
+                        else:
+                            self.assertEqual(terminal["finish_reason"], finish)
+
+    async def test_named_choice_checks_each_completed_call(self):
+        request = make_request(tool_choice={"function": {"name": "get_weather"}})
+        for stream in (False, True):
+            for name in ("get_weather", "other"):
+                with self.subTest(stream=stream, name=name):
+                    mc = make_mc([tool_text() + tool_text().replace("get_weather", name)])
+                    frames, result = await run_collector(mc, request, stream)
+                    terminal = frames[-1] if stream else result
+                    if name == "get_weather":
+                        self.assertEqual(terminal["finish_reason"], "tool_calls")
+                    else:
+                        self.assertIsInstance(terminal, IncompleteToolCallError)
 
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")

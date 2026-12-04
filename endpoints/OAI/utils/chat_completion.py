@@ -40,6 +40,7 @@ from endpoints.OAI.types.chat_completion import (
     ChatCompletionResponse,
 )
 from endpoints.OAI.types.common import Timings, UsageStats
+from endpoints.OAI.types.tools import NamedToolChoice
 from endpoints.OAI.utils.completion import _gen_label, _parse_gen_request_id
 from endpoints.OAI.utils.stream_parser import (
     CONTENT,
@@ -821,6 +822,8 @@ async def _chat_stream_collector(
     full_content = ""
     full_tool = ""
     saw_tool = False
+    choice = params.tool_choice
+    requires_call = choice == "required" or isinstance(choice, NamedToolChoice)
     finished_calls = []
     constrain_calls = (
         bool(params.tools) and params.tool_choice != "none" and mc.constrain_tool_calls
@@ -1003,7 +1006,7 @@ async def _chat_stream_collector(
             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
                 collected_logprobs += generation["logprobs_content"]
 
-            if finish_reason == "stop" and saw_tool:
+            if finish_reason == "stop" and (saw_tool or requires_call):
                 if tool_parser is not None:
                     calls = tool_parser.finish()
                 else:
@@ -1016,6 +1019,10 @@ async def _chat_stream_collector(
                         else None,
                     )
                 if not calls:
+                    raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                if isinstance(choice, NamedToolChoice) and any(
+                    call.function.name != choice.function.name for call in calls
+                ):
                     raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
                 for index, call in enumerate(calls):
                     call.index = index
