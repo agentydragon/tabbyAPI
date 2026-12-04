@@ -3,7 +3,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 OLMo 3 - function-call lines with JSON values
@@ -30,8 +30,11 @@ DETECT = FormatSignature(
 )
 
 _OUTER = re.compile(r"<function_calls>(.*?)</function_calls>", re.DOTALL)
-_CALL = re.compile(r"([A-Za-z_][\w.\-]*)\s*\((.*)\)\s*$", re.DOTALL)
+_CALL_HEAD = re.compile(r"([A-Za-z_][\w.\-]*)\s*\(")
+_CALL = re.compile(_CALL_HEAD.pattern + r"(.*)\)\s*$", re.DOTALL)
 _KEY = re.compile(r"\s*([A-Za-z_][\w\-]*)\s*=\s*", re.DOTALL)
+_SPACE = re.compile(r"\s*")
+_PYTHON_LITERAL = re.compile(r"True|False|None|'(?:[^'\\]|\\.)*'", re.DOTALL)
 
 
 def _split_args(text: str) -> list[str]:
@@ -118,4 +121,49 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
     xlogger.debug(
         f"olmo3: Parsed {len(results)} tool calls", {"raw_text": text, "results": results}
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    decoder = json.JSONDecoder()
+    results = []
+    for block in complete_matches(_OUTER, text):
+        body = block[1].strip()
+        if not body:
+            return []
+        pos = 0
+        while pos < len(body):
+            head = _CALL_HEAD.match(body, pos)
+            if not head:
+                return []
+            pos = _SPACE.match(body, head.end()).end()
+            args = {}
+            while not body.startswith(")", pos):
+                key = _KEY.match(body, pos)
+                if not key:
+                    return []
+                try:
+                    value, pos = decoder.raw_decode(body, key.end())
+                except json.JSONDecodeError:
+                    # Accept the model's alternate spelling only as a complete literal.
+                    literal = _PYTHON_LITERAL.match(body, key.end())
+                    if not literal:
+                        raise
+                    value, pos = _parse_value(literal[0]), literal.end()
+                args[key[1]] = value
+                pos = _SPACE.match(body, pos).end()
+                if not body.startswith(",", pos):
+                    break
+                pos = _SPACE.match(body, pos + 1).end()
+            if not body.startswith(")", pos):
+                return []
+            end = _SPACE.match(body, pos + 1).end()
+            if end < len(body) and "\n" not in body[pos + 1 : end]:
+                return []
+            pos = end
+            results.append(
+                ToolCall(
+                    function=Tool(name=head[1], arguments=json.dumps(args, ensure_ascii=False))
+                )
+            )
     return results

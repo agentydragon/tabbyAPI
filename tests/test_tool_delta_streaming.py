@@ -284,6 +284,11 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                 '<｜DSML｜invoke name="unfinished"></｜DSML｜tool_calls>',
             ),
             ("hermes", '<tool_call>{"name":"x","arguments":{}} broken {</tool_call>'),
+            (
+                "kimi",
+                "<|tool_calls_section_begin|><|tool_call_begin|>functions.x:0"
+                '<|tool_call_argument_begin|>{"x":<|tool_call_end|><|tool_calls_section_end|>',
+            ),
         ]:
             for stream in (False, True):
                 with self.subTest(fmt=fmt, stream=stream):

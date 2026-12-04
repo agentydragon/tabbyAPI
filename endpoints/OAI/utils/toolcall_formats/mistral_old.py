@@ -71,7 +71,7 @@ def parse_complete_toolcalls(text, param_types):
         calls, end = decoder.raw_decode(payload)
         if not isinstance(calls, list) or not calls:
             return []
-        parsed = _parse_calls(calls)
+        parsed = _parse_calls(calls, complete=True)
         if len(parsed) != len(calls):
             return []
         results.extend(parsed)
@@ -79,7 +79,7 @@ def parse_complete_toolcalls(text, param_types):
     return results
 
 
-def _parse_calls(calls):
+def _parse_calls(calls, *, complete=False):
     if not isinstance(calls, list):
         calls = [calls]
 
@@ -89,6 +89,10 @@ def _parse_calls(calls):
             continue
         func_name = call.get("name")
         if not func_name:
+            continue
+        if complete and (
+            not isinstance(func_name, str) or not func_name.strip() or "arguments" not in call
+        ):
             continue
         arguments = call.get("arguments", {})
         if isinstance(arguments, str):

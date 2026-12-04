@@ -306,28 +306,24 @@ def parse_complete_tool_calls(
     if not parser:
         return []
     parse_complete = getattr(parser, "parse_complete_toolcalls", None)
+    if parse_complete is None:
+        return []
     # The channel parser emits one normalized terminator per tool message.
-    # For other formats with no strict batch parser, validate each tagged frame
-    # independently. A stop-delimited format owns its entire input.
-    end = message_end or (parser.TOOLCALL_END if parse_complete is None else None)
-    if end:
-        if not text.endswith(end):
+    if message_end:
+        if not text.endswith(message_end):
             return []
-        frames = (part + end for part in text[: -len(end)].split(end))
+        frames = (part + message_end for part in text[: -len(message_end)].split(message_end))
     else:
         frames = (text,)
     result = []
     try:
         for frame in frames:
-            if parse_complete:
-                calls = parse_complete(frame, param_types)
-            else:
-                calls = parse_toolcalls(frame, tool_format, param_types)
+            calls = parse_complete(frame, param_types)
             if not calls or any(
                 not isinstance(json.loads(call.function.arguments), dict) for call in calls
             ):
                 return []
             result.extend(calls)
-    except ValueError:
+    except (ValueError, TypeError, SyntaxError, RecursionError):
         return []
     return result

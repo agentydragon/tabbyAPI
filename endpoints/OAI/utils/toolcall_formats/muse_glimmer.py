@@ -93,7 +93,7 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
 
 def parse_complete_toolcalls(text, param_types):
     _, opener, body = text.partition("<|message|>")
-    if not opener:
+    if not opener or not body.endswith("<|eom|>"):
         return []
     body = body.removesuffix("<|eom|>").strip()
     if body.startswith("<atem:function_calls>"):

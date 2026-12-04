@@ -2,7 +2,11 @@ import re
 import json
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    complete_matches,
+    framed_bodies,
+)
 
 """
 DeepSeek-V4 - DSML invoke blocks with explicitly typed parameters
@@ -42,9 +46,9 @@ DETECT = FormatSignature(
     reasoning_tags=("<think>", "</think>"),
 )
 
-_INVOKE = re.compile(r'<｜DSML｜ ?invoke name="(.*?)">(.*?)</｜DSML｜ ?invoke>', re.DOTALL)
+_INVOKE = re.compile(r'<｜DSML｜ ?invoke name="([^"]*)">(.*?)</｜DSML｜ ?invoke>', re.DOTALL)
 _PARAM = re.compile(
-    r'<｜DSML｜ ?parameter name="(.*?)" string="(true|false)">(.*?)</｜DSML｜ ?parameter>',
+    r'<｜DSML｜ ?parameter name="([^"]*)" string="(true|false)">(.*?)</｜DSML｜ ?parameter>',
     re.DOTALL,
 )
 
@@ -55,17 +59,23 @@ def parse_toolcalls(text: str, log_name: str = "deepseek_v4", *, complete=False)
     for im in matches(_INVOKE, text):
         func_name = im.group(1).strip()
         if not func_name:
+            if complete:
+                return []
             continue
 
         args = {}
         for pm in matches(_PARAM, im.group(2)):
             param_name, is_string, value = pm.groups()
+            if complete and not param_name:
+                return []
             if is_string == "true":
                 args[param_name] = value
             else:
                 try:
                     args[param_name] = json.loads(value)
                 except (json.JSONDecodeError, ValueError):
+                    if complete:
+                        raise
                     args[param_name] = value
 
         args_json = json.dumps(args, ensure_ascii=False)
@@ -83,10 +93,9 @@ def parse_complete_toolcalls(text, param_types):
 
 
 def parse_framed_invokes(text, start, end):
-    frames = re.compile(re.escape(start) + "(.*?)" + re.escape(end), re.DOTALL)
     results = []
-    for frame in complete_matches(frames, text):
-        calls = parse_toolcalls(frame.group(1), complete=True)
+    for body in framed_bodies(text, start, end):
+        calls = parse_toolcalls(body, complete=True)
         if not calls:
             return []
         results.extend(calls)

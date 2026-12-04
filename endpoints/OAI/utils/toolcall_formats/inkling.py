@@ -3,7 +3,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 Inkling 2 - structural message format with JSON tool calls
@@ -43,14 +43,23 @@ _CALL = re.compile(
 
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
+    return _parse_calls(text)
+
+
+def _parse_calls(text: str, *, complete=False) -> list[ToolCall]:
     results = []
-    for match in _CALL.finditer(text):
+    matches = complete_matches(_CALL, text) if complete else _CALL.finditer(text)
+    for match in matches:
+        if complete and not match[0].endswith(END):
+            return []
         header_name = match.group(1).strip()
         body = match.group(2).strip()
 
         try:
             call = json.loads(body)
         except (json.JSONDecodeError, ValueError):
+            if complete:
+                raise
             xlogger.warning(
                 "inkling: Tool call is not valid JSON and was dropped",
                 {"raw_text": body},
@@ -58,6 +67,8 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
             continue
 
         if not isinstance(call, dict):
+            if complete:
+                return []
             xlogger.warning(
                 "inkling: Tool call is not a JSON object and was dropped",
                 {"raw_text": body},
@@ -67,6 +78,8 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         name = call.get("name") if isinstance(call.get("name"), str) else None
         name = name or header_name
         if not name:
+            if complete:
+                return []
             xlogger.warning("inkling: Tool call has no name and was dropped", {"raw_text": body})
             continue
 
@@ -76,8 +89,11 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
             try:
                 args = json.loads(args)
             except (json.JSONDecodeError, ValueError):
-                pass
+                if complete:
+                    raise
         if not isinstance(args, dict):
+            if complete:
+                return []
             xlogger.warning(
                 f"inkling: Arguments of {name} are not an object; passing none",
                 {"raw_text": body},
@@ -91,3 +107,7 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         {"raw_text": text, "results": results},
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    return _parse_calls(text, complete=True)
