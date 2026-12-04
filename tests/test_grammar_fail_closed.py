@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -12,10 +12,12 @@ from fastapi import HTTPException
 pytest.importorskip("exllamav3")
 
 from backends.exllamav3.grammar import ExLlamaV3Grammar  # noqa: E402
+from backends.exllamav3.model import ExllamaV3Container
 from exllamav3 import Tokenizer
 from tokenizers import Tokenizer as HFTokenizer, models, pre_tokenizers, decoders
+import torch
 from endpoints.OAI.types.chat_completion import ChatCompletionRequest
-from endpoints.OAI.utils.toolcall_grammar import tool_call_grammar
+from endpoints.OAI.utils.toolcall_grammar import reasoning_token_ids, tool_call_grammar
 from common import model
 from common.errors import GrammarParseError
 from endpoints.Kobold.utils import generation as kobold_generation
@@ -114,7 +116,14 @@ class NativeToolFilterTests(unittest.TestCase):
                     add_prefix_space=False, use_regex=False
                 )
                 tokenizer.decoder = decoders.ByteLevel()
-                special = ["<|endoftext|>", "<|im_end|>", "<tool_call>", "</tool_call>"]
+                special = [
+                    "<|endoftext|>",
+                    "<|im_end|>",
+                    "<tool_call>",
+                    "</tool_call>",
+                    "<think>",
+                    "</think>",
+                ]
                 tokenizer.add_special_tokens(special)
                 tokenizer.save(str(path / "tokenizer.json"))
                 (path / "added_tokens.json").write_text(
@@ -146,28 +155,104 @@ class NativeToolFilterTests(unittest.TestCase):
             req = ChatCompletionRequest(
                 messages=[], tools=[{"type": "function", "function": {"name": "exec"}}]
             )
+            reasoning_end = "</think>"
+            reasoning_tokens = reasoning_token_ids(tokenizer, reasoning_end)
             for fmt, head, tail in [
                 ("qwen3_coder", "<function=exec><parameter=code>x", "</parameter></function>"),
                 ("hermes", '{"name":"exec","arguments":{"code":"x', '"}}'),
             ]:
-                handler = ExLlamaV3Grammar()
-                handler.add_grammar_filter(
-                    tool_call_grammar(req, fmt, tokenizer.single_id), tokenizer, lark=True
-                )
-                (lmfilter,) = handler.filters
-                for part, allowed in [
-                    ("<tool_call>" + head, False),
-                    (tail, False),
-                    ("</tool_call>", True),
-                ]:
-                    for token in tokenizer.tokenizer.encode(part, add_special_tokens=False).ids:
-                        lmfilter.feed(token)
-                    mask = lmfilter.get_next_logit_mask()[0]
-                    for token in stops:
-                        with self.subTest(fmt=fmt, part=part, token=token):
-                            self.assertEqual(
-                                bool(int(mask[token // 32]) & (1 << (token % 32))), allowed
-                            )
+                for reasoning_close in [(), (reasoning_end,), ("</", "think", ">")]:
+                    handler = ExLlamaV3Grammar()
+                    handler.add_grammar_filter(
+                        tool_call_grammar(
+                            req,
+                            fmt,
+                            tokenizer.single_id,
+                            reasoning_start="<think>",
+                            reasoning_end=reasoning_end,
+                            reasoning_tokens=reasoning_tokens,
+                            start_in_reasoning=bool(reasoning_close),
+                        ),
+                        tokenizer,
+                        lark=True,
+                    )
+                    (lmfilter,) = handler.filters
+                    if reasoning_close:
+                        for part in ("Thinking about <tool_call>.", *reasoning_close):
+                            for token in tokenizer.tokenizer.encode(
+                                part, add_special_tokens=False
+                            ).ids:
+                                lmfilter.feed(token)
+
+                    for part, allowed in [
+                        ("<tool_call>" + head, False),
+                        (tail, False),
+                        ("</tool_call>", True),
+                    ]:
+                        for token in tokenizer.tokenizer.encode(part, add_special_tokens=False).ids:
+                            lmfilter.feed(token)
+                        mask = lmfilter.get_next_logit_mask()[0]
+                        for token in stops:
+                            with self.subTest(
+                                fmt=fmt, close=reasoning_close, part=part, token=token
+                            ):
+                                self.assertEqual(
+                                    bool(int(mask[token // 32]) & (1 << (token % 32))), allowed
+                                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_in_reasoning", [False, True])
+@pytest.mark.parametrize("native_grammar", [False, True])
+async def test_tool_grammar_filters_and_token_healing(start_in_reasoning, native_grammar):
+    container = ExllamaV3Container.__new__(ExllamaV3Container)
+    container.active_job_ids = {}
+    container.job_phases = {}
+    container.reasoning = True
+    container.reasoning_end_token = "</think>"
+    container.max_seq_len = 4096
+    container.max_rq_tokens = None
+    container.bos_token_id = None
+    container.hf_model = SimpleNamespace(add_bos_token=lambda: False, eos_tokens=lambda: [7])
+    container.config = SimpleNamespace(eos_token_id_list=[7])
+    container.cache = SimpleNamespace(max_num_tokens=4096)
+    container.generator = SimpleNamespace(generator=SimpleNamespace(max_draft_tokens=3))
+    container.tokenizer = SimpleNamespace(actual_vocab_size=10)
+    container.encode_prompt = lambda *a, **k: torch.tensor([[1, 2]], dtype=torch.long)
+
+    params = ChatCompletionRequest(
+        messages=[], reasoning_override={"temperature": 0.5}, token_healing=True
+    )
+    lark = 'start: "hello"\n' if native_grammar else None
+    lmfilter = object()
+    job = MagicMock()
+    job.queue.empty.return_value = True
+    job.__aiter__.return_value = [
+        {"stage": "streaming", "text": "hello", "token_ids": torch.tensor([[3]])}
+    ]
+    with (
+        patch("backends.exllamav3.grammar.LLGuidanceFilter", return_value=lmfilter) as filter_,
+        patch("backends.exllamav3.model.AsyncJob", return_value=job) as create_job,
+    ):
+        stream = container.generate_gen(
+            "request",
+            "prompt",
+            params,
+            AsyncMock(),
+            reasoning_phase=start_in_reasoning,
+            lark_grammar=lark,
+        )
+        async for _ in stream:
+            assert container.set_generation_phase("request", not start_in_reasoning)
+            assert container.set_generation_phase("request", start_in_reasoning)
+    assert create_job.call_args.kwargs["filters"] == ([lmfilter] if native_grammar else [])
+    assert create_job.call_args.kwargs["token_healing"] is not native_grammar
+    if native_grammar:
+        assert filter_.call_args.kwargs["trigger_token"] is None
+    else:
+        filter_.assert_not_called()
+    assert job.set_sampler.call_count == 2
+    job.set_filters.assert_not_called()
 
 
 class GrammarParseErrorEndpointTests(unittest.IsolatedAsyncioTestCase):

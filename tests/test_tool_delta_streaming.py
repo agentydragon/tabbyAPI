@@ -15,7 +15,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from common.errors import IncompleteToolCallError
+from common.errors import GrammarParseError, IncompleteToolCallError
 
 from endpoints.OAI.types.chat_completion import ChatCompletionMessage, ChatCompletionRequest
 from endpoints.OAI.utils import chat_completion as cc
@@ -363,7 +363,11 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                 mc = make_mc(
                     ["hello"],
                     constrain_tool_calls=enabled,
-                    tokenizer=SimpleNamespace(single_id=lambda text: None),
+                    tokenizer=SimpleNamespace(
+                        single_id=lambda text: None,
+                        config=SimpleNamespace(eos_token_id_list=[]),
+                        tokenizer=SimpleNamespace(get_added_tokens_decoder=dict),
+                    ),
                 )
                 original = mc.stream_generate
                 received = []
@@ -381,6 +385,19 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertEqual(received, [None])
 
+    async def test_forced_reasoning_budget_rejected_before_constrained_sampling(self):
+        for request, model_budget in [
+            (make_request(reasoning_budget_tokens=0), None),
+            (make_request(reasoning={"max_tokens": 8}), None),
+            (make_request(), 16),
+        ]:
+            mc = make_mc([], constrain_tool_calls=True, reasoning_budget_tokens=model_budget)
+            mc.stream_generate = AsyncMock()
+            _, result = await run_collector(mc, request, streaming=False, start_in_reasoning=True)
+            self.assertIsInstance(result, GrammarParseError)
+            self.assertIn("reasoning budget", str(result))
+            mc.stream_generate.assert_not_called()
+
     async def test_required_call_when_generation_stops_in_reasoning(self):
         named = {"type": "function", "function": {"name": "get_weather"}}
         for stream in (False, True):
@@ -392,7 +409,11 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                             finish_reason=finish,
                             eos_reason="stop_token" if finish == "stop" else "max_new_tokens",
                             constrain_tool_calls=True,
-                            tokenizer=SimpleNamespace(single_id=lambda text: 42),
+                            tokenizer=SimpleNamespace(
+                                single_id=lambda text: 42,
+                                config=SimpleNamespace(eos_token_id_list=[]),
+                                tokenizer=SimpleNamespace(get_added_tokens_decoder=dict),
+                            ),
                         )
                         frames, result = await run_collector(
                             mc, make_request(tool_choice=choice), stream, start_in_reasoning=True

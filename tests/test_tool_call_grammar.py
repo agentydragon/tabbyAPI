@@ -23,13 +23,21 @@ class ToolCallMaskTests(unittest.TestCase):
             eos = json.loads((path / "generation_config.json").read_text())["eos_token_id"]
         else:
             alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
-            cls.tokens = Tokenizer(models.BPE({s: i for i, s in enumerate(alphabet)}, []))
+            vocab = {s: i for i, s in enumerate(alphabet + ["><"])}
+            cls.tokens = Tokenizer(models.BPE(vocab, [(">", "<")]))
             cls.tokens.pre_tokenizer = pre_tokenizers.ByteLevel(
                 add_prefix_space=False, use_regex=False
             )
             cls.tokens.decoder = decoders.ByteLevel()
             cls.tokens.add_special_tokens(
-                ["<|im_end|>", "<|endoftext|>", "<tool_call>", "</tool_call>"]
+                [
+                    "<|im_end|>",
+                    "<|endoftext|>",
+                    "<tool_call>",
+                    "</tool_call>",
+                    "<think>",
+                    "</think>",
+                ]
             )
             eos = [cls.tokens.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")]
         cls.ll = LLTokenizer(cls.tokens.to_str(), eos_token=eos)
@@ -49,8 +57,22 @@ class ToolCallMaskTests(unittest.TestCase):
             **overrides,
         )
 
-    def matcher(self, fmt, **overrides):
-        grammar = tool_call_grammar(self.request(**overrides), fmt, self.tokens.token_to_id)
+    def matcher(self, fmt, *, reasoning=False, start_in_reasoning=False, **overrides):
+        reasoning_options = {}
+        if reasoning:
+            reasoning_options = {
+                "reasoning_start": "<think>",
+                "reasoning_end": "</think>",
+                "reasoning_tokens": [
+                    token
+                    for tag in ("<think>", "<tool_call>", "</tool_call>")
+                    if (token := self.tokens.token_to_id(tag)) is not None
+                ],
+                "start_in_reasoning": start_in_reasoning,
+            }
+        grammar = tool_call_grammar(
+            self.request(**overrides), fmt, self.tokens.token_to_id, **reasoning_options
+        )
         matcher = LLMatcher(self.ll, grammar)
         self.assertFalse(matcher.is_error(), matcher.get_error())
         return matcher
@@ -108,6 +130,41 @@ class ToolCallMaskTests(unittest.TestCase):
         )
         self.feed(m, "lookup><parameter=code>x</parameter></function></tool_call>")
         self.assertTrue(m.is_accepting() or m.is_stopped())
+
+    def test_required_reasoning_closes_before_first_content_sample(self):
+        for close, rest in [
+            (["</think>"], "<tool_call>"),
+            (["</", "think", ">"], "<tool_call>"),
+            (["</", "think", "><"], "tool_call>"),
+        ]:
+            with self.subTest(close=close):
+                m = self.matcher(
+                    "qwen3_5",
+                    reasoning=True,
+                    start_in_reasoning=True,
+                    tool_choice={"type": "function", "function": {"name": "lookup"}},
+                )
+                self.feed(m, "Thinking <tool_call> is still reasoning.")
+                self.expect_eos(m, False)
+                for fragment in close:
+                    self.feed(m, fragment)
+                self.assertEqual(m.validate_tokens(self.tokens.encode("bad").ids), 0)
+                self.feed(m, rest + "<function=")
+                self.assertEqual(m.validate_tokens(self.tokens.encode("exec").ids), 0)
+                self.feed(m, "lookup><parameter=code>x</parameter></function></tool_call>")
+                self.expect_eos(m, True)
+
+    def test_auto_allows_unfinished_reasoning_and_thought_between_calls(self):
+        m = self.matcher("qwen3_5", reasoning=True)
+        call = "<tool_call><function=exec><parameter=code>x</parameter></function></tool_call>"
+        self.feed(m, "Before <think>tool marker <tool_call> in reasoning")
+        self.expect_eos(m, True)
+        self.feed(m, "</think>" + call + " Between <think>second thought")
+        self.expect_eos(m, True)
+        self.feed(m, "</think><tool_call><function=")
+        self.expect_eos(m, False)
+        self.feed(m, "exec><parameter=code>x</parameter></function></tool_call>")
+        self.expect_eos(m, True)
 
     def test_qwen_constrains_syntax_independently_of_argument_schema(self):
         req = self.request()
