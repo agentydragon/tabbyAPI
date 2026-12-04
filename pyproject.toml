@@ -58,6 +58,7 @@ extras = [
     "huggingface_hub < 1.0",
 ]
 dev = [
+    "llguidance",
     "ruff == 0.11.10"
 ]
 cu12 = [

@@ -612,6 +612,13 @@ class ModelConfig(BaseConfigModel):
             "tokens are forced). Overridable per request via reasoning_budget_message."
         ),
     )
+    constrain_tool_calls: bool = Field(
+        False,
+        description=(
+            "Apply a sampling grammar to chat requests that enable tools (default: False).\n"
+            "Supported tool formats: Hermes and Qwen3-Coder, including their aliases."
+        ),
+    )
     tool_format: Optional[str] = Field(
         "auto",
         description=(

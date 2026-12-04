@@ -342,6 +342,7 @@ LOAD_OPTION_GROUPS = [
             "reasoning_budget_tokens",
             "reasoning_budget_message",
             "tool_format",
+            "constrain_tool_calls",
             "harmony",
             "muse_glimmer",
             "inkling",

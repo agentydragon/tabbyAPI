@@ -227,6 +227,8 @@ class ExLlamaV3Grammar:
         grammar_string: str,
         tokenizer: Tokenizer,
         trigger_token_id: Optional[int] = None,
+        *,
+        lark: bool = False,
     ):
         """Adds an ExllamaV3 filter based on a context-free grammar.
 
@@ -234,7 +236,7 @@ class ExLlamaV3Grammar:
         definition operator (GBNF uses `::=`).
         """
 
-        grammar_kind = "gbnf_grammar" if "::=" in grammar_string else "lark_grammar"
+        grammar_kind = "gbnf_grammar" if not lark and "::=" in grammar_string else "lark_grammar"
 
         try:
             lmfilter = self._filter(

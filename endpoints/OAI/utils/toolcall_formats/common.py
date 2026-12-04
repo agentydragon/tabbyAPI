@@ -31,6 +31,13 @@ class FormatSignature:
     structured: bool = False
 
 
+def excluding(*markers):
+    """A text lexeme cannot consume a delimiter, including its ordinary-token spelling."""
+    any_text = "/(?s:.*)/"
+    choices = " | ".join(json.dumps(marker) for marker in markers)
+    return f"{any_text} & ~({any_text} ({choices}) {any_text})"
+
+
 # Markdown code fence patterns
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*", re.MULTILINE)
 CODE_FENCE_END_RE = re.compile(r"\s*```\s*$", re.MULTILINE)

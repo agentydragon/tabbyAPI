@@ -30,7 +30,66 @@ DETECT = FormatSignature(
     reasoning_tags=("<think>", "</think>"),
 )
 
-_OUTER = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_FRAME_META = re.compile(r'["<]')
+_STRING_META = re.compile(r'["\\]')
+
+
+class HermesToolFrame:
+    """Find a closing tag outside JSON strings, including across chunks."""
+
+    def __init__(self):
+        self._in_string = False
+        self._escaped = False
+        self._pending = ""
+
+    def consume_frame(self, text: str) -> tuple[str, str | None]:
+        """Return tool text and the remainder after the closing tag, if found."""
+        text = self._pending + text
+        end, closed = self._scan(text)
+        self._pending = "" if closed else text[end:]
+        return text[:end], text[end:] if closed else None
+
+    def _scan(self, text: str, pos: int = 0) -> tuple[int, bool]:
+        """Consume through the closing tag, holding only a partial closing tag."""
+        while pos < len(text):
+            if self._in_string:
+                if self._escaped:
+                    self._escaped = False
+                    pos += 1
+                match = _STRING_META.search(text, pos)
+                if not match:
+                    break
+                self._escaped = match[0] == "\\"
+                self._in_string = self._escaped
+            else:
+                match = _FRAME_META.search(text, pos)
+                if not match:
+                    break
+                if match[0] == '"':
+                    self._in_string = True
+                elif text.startswith(TOOLCALL_END, match.start()):
+                    return match.start() + len(TOOLCALL_END), True
+                elif len(text) - match.start() < len(TOOLCALL_END) and TOOLCALL_END.startswith(
+                    text[match.start() :]
+                ):
+                    return match.start(), False
+            pos = match.end()
+        return len(text), False
+
+
+def _blocks(text: str, *, complete: bool = False):
+    pos = 0
+    while (start := text.find(TOOLCALL_START, pos)) != -1:
+        if complete and text[pos:start].strip():
+            raise ValueError("Unexpected text before a complete Hermes tool call")
+        body = start + len(TOOLCALL_START)
+        end, closed = HermesToolFrame()._scan(text, body)
+        if not closed:
+            break
+        yield text[body : end - len(TOOLCALL_END)]
+        pos = end
+    if complete and text[pos:].strip():
+        raise ValueError("Incomplete Hermes tool call")
 
 
 def _parse_block(block: str):
@@ -55,8 +114,8 @@ def _parse_block(block: str):
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
     results = []
-    for match in _OUTER.finditer(text):
-        call = _parse_block(match.group(1))
+    for block in _blocks(text):
+        call = _parse_block(block)
         if not isinstance(call, dict) or not call.get("name"):
             continue
 
@@ -82,3 +141,40 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         f"hermes: Parsed {len(results)} tool calls", {"raw_text": text, "results": results}
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    results = []
+    for block in _blocks(text, complete=True):
+        block = block.strip()
+        # Preserve the fenced JSON some Hermes models emit.
+        if block.startswith("```"):
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", block, re.DOTALL)
+            if not fenced:
+                return []
+            block = fenced.group(1)
+        call = json.loads(block)
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+            return []
+        args = call.get("arguments", call.get("parameters", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            return []
+        results.append(
+            ToolCall(
+                function=Tool(name=call["name"], arguments=json.dumps(args, ensure_ascii=False))
+            )
+        )
+    return results
+
+
+def tool_call_body_rules(functions):
+    names = " | ".join(json.dumps(json.dumps(fn.name, ensure_ascii=False)) for fn in functions)
+    return [
+        r'body: "{" ws (name ws "," ws arguments | arguments ws "," ws name) ws "}"',
+        r'name: "\"name\"" ws ":" ws NAME',
+        f"NAME: {names}",
+        r'arguments: "\"arguments\"" ws ":" ws object',
+        'object: %json {"type":"object"}',
+    ]
