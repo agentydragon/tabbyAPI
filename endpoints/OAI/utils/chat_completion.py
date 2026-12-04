@@ -52,11 +52,11 @@ from endpoints.OAI.utils.stream_parser import (
 )
 from endpoints.OAI.utils.tools import (
     get_toolcall_tags,
+    make_incremental_tool_parser,
     parse_complete_tool_calls,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.toolcall_grammar import tool_call_grammar
-from endpoints.OAI.utils.toolcall_stream import make_delta_streamer
 from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
 
 
@@ -806,8 +806,8 @@ async def _chat_stream_collector(
     choice.
 
     In streaming mode, emits chunks of text to be emitted as deltas to the client, divided into
-    reasoning/content/tool phases. Tool calls are parsed together at the end of stream, so the
-    last chunk contains all tool calls collected for the turn.
+    reasoning/content/tool phases. Formats with incremental parsers can emit argument fragments
+    as they arrive. Other formats emit their calls together at the end of the stream.
 
     In non-streaming mode, collects everything with the same logic but then emits a single
     response packet at the end, to be combined with any other choices (for n>1 requests) and
@@ -819,6 +819,7 @@ async def _chat_stream_collector(
     full_reasoning = ""
     full_content = ""
     full_tool = ""
+    saw_tool = False
     finished_calls = []
     constrain_calls = (
         bool(params.tools) and params.tool_choice != "none" and mc.constrain_tool_calls
@@ -864,17 +865,8 @@ async def _chat_stream_collector(
             tool_calls_in_reasoning=mc.tool_calls_in_reasoning and not constrain_calls,
         )
 
-    # Incremental tool_calls deltas: for formats that support it, emit
-    # OpenAI-style tool call fragments as they are generated instead of one
-    # complete delta at end of stream. The end-of-stream parse stays as the
-    # fallback whenever the streamer produced nothing.
-    # Parameter types declared by the request's tools: a string parameter is
-    # never reinterpreted as a JSON literal, and the delta streamer can emit it
-    # as it is generated
     param_types = param_types_from_tools(params.tools)
-    tool_streamer = None
-    if streaming_mode and use_tool:
-        tool_streamer = make_delta_streamer(tool_format, param_types)
+    tool_parser = make_incremental_tool_parser(tool_format, param_types) if use_tool else None
 
     # Reasoning budget: when the reasoning phase exceeds the budget, force
     # end-of-reasoning tokens into the output stream so the model answers
@@ -981,9 +973,11 @@ async def _chat_stream_collector(
                     delta_content += sub
                     full_content += sub
                 else:
-                    full_tool += sub
-                    if tool_streamer is not None:
-                        tool_deltas.extend(tool_streamer.feed(sub))
+                    saw_tool = True
+                    if tool_parser is None:
+                        full_tool += sub
+                    else:
+                        tool_deltas.extend(tool_parser.feed(sub))
 
             if parser.in_reasoning != phase_applied and not finish_reason:
                 # Retried on the next chunk if the backend can't switch yet
@@ -1011,18 +1005,19 @@ async def _chat_stream_collector(
             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
                 collected_logprobs += generation["logprobs_content"]
 
-            if finish_reason == "stop" and full_tool:
-                calls = parse_complete_tool_calls(
-                    full_tool,
-                    tool_format,
-                    param_types,
-                    parser.tool_message_end if isinstance(parser, ChannelStreamParser) else None,
-                )
-                if not calls or (
-                    tool_streamer
-                    and tool_streamer.emitted
-                    and not tool_streamer.emitter.verify(calls, label)
-                ):
+            if finish_reason == "stop" and saw_tool:
+                if tool_parser is not None:
+                    calls = tool_parser.finish()
+                else:
+                    calls = parse_complete_tool_calls(
+                        full_tool,
+                        tool_format,
+                        param_types,
+                        parser.tool_message_end
+                        if isinstance(parser, ChannelStreamParser)
+                        else None,
+                    )
+                if not calls:
                     raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
                 for index, call in enumerate(calls):
                     call.index = index
@@ -1057,7 +1052,7 @@ async def _chat_stream_collector(
                 generation["delta_tool_calls"] = ""
                 if tool_deltas:
                     await gen_queue.put({"index": task_idx, "delta_tool_calls": tool_deltas})
-                if finished_calls and not (tool_streamer and tool_streamer.emitted):
+                if finished_calls and tool_parser is None:
                     generation["delta_tool_calls"] = finished_calls
                 await gen_queue.put(generation)
 

@@ -245,17 +245,17 @@ def detect_reasoning_tags(
     return None, None
 
 
+# Keys are parser modules so aliases inherit incremental parsing.
+_INCREMENTAL_PARSERS = {qwen3_coder: qwen3_coder.QwenToolCallParser}
+
+
 def supports_delta_streaming(tool_format: str) -> bool:
-    """
-    True for formats with an incremental delta streamer (see toolcall_stream).
-    These formats can stream partial tool_calls argument deltas instead of
-    one complete delta at end of stream.
-    """
+    return ALL_TOOLCALL_FORMATS.get(tool_format) in _INCREMENTAL_PARSERS
 
-    # Imported here: toolcall_stream imports this module
-    from endpoints.OAI.utils.toolcall_stream import DELTA_STREAMERS
 
-    return canonical_format_name(tool_format) in DELTA_STREAMERS
+def make_incremental_tool_parser(tool_format: Optional[str], param_types: Optional[dict] = None):
+    factory = _INCREMENTAL_PARSERS.get(ALL_TOOLCALL_FORMATS.get(tool_format))
+    return factory(param_types) if factory else None
 
 
 @lru_cache(maxsize=None)

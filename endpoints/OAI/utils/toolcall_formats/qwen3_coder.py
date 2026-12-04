@@ -1,14 +1,10 @@
-import re
 import json
+import re
+
 from common.errors import GrammarParseError
-from common.logger import xlogger
-from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import (
-    FormatSignature,
-    coerce_param_value,
-    complete_matches,
-    excluding,
-)
+from endpoints.OAI.types.tools import ToolCall
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, excluding
+from endpoints.OAI.utils.toolcall_stream import ToolCallDeltaEmitter
 
 """
 Qwen3.5 / Qwen3-Coder - pseudo-XML syntax
@@ -41,52 +37,99 @@ DETECT = FormatSignature(
     reasoning_tags=("<think>", "</think>"),
 )
 
-_OUTER = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-_FUNC = re.compile(r"<function=([^>\s]+)[^>]*>(.*?)</function>", re.DOTALL)
-_PARAM = re.compile(r"<parameter=([^>\s]+)[^>]*>(.*?)</parameter>", re.DOTALL)
+_FUNCTION_OPEN = re.compile(r"<function=([^<>\s]+)(?:\s+[^<>]*)?>")
+_PARAMETER_OPEN = re.compile(r"<parameter=([^<>\s]+)(?:\s+[^<>]*)?>")
+_FUNCTION_END = "</function>"
+_PARAMETER_END = "</parameter>"
+_VALUE_ENDS = (_PARAMETER_END, _FUNCTION_END, TOOLCALL_END)
+_VALUE_BOUNDARY = re.compile("|".join(map(re.escape, _VALUE_ENDS)))
 
 
-def strip_parameter_delimiters(value: str) -> str:
-    """Remove the single newline on each side of a value in the Qwen template."""
-    return value.removeprefix("\n").removesuffix("\n")
+class QwenToolCallParser:
+    """Parse the tool channel once. Deltas are provisional until finish succeeds."""
 
+    def __init__(self, param_types=None):
+        self._emitter = ToolCallDeltaEmitter(param_types)
+        self._state = "outside"
+        self._buf = ""
 
-def parse_toolcalls(text: str, param_types=None, *, complete=False) -> list[ToolCall]:
-    matches = complete_matches if complete else re.Pattern.finditer
-    outer = list(matches(_OUTER, text))
-    # The standalone parser also accepts bare function blocks.
-    blocks = [m.group(1) for m in outer] if outer else [text]
-    results = []
-    for inner in blocks:
-        functions = list(matches(_FUNC, inner))
-        if complete and not functions:
+    def finish(self) -> list[ToolCall]:
+        """Only publish a batch after every wrapper, function and parameter closed."""
+        if self._state != "outside" or self._buf:
             return []
-        for fm in functions:
-            func_name = fm.group(1)
-            func_body = fm.group(2)
-            declared = (param_types or {}).get(func_name, {})
-            args: dict[str, any] = {}
-            for pm in matches(_PARAM, func_body):
-                key = pm.group(1).strip()
-                value = pm.group(2)
-                kind = declared.get(key)
-                if kind == "string":
-                    args[key] = strip_parameter_delimiters(value)
-                else:
-                    args[key] = coerce_param_value(value, kind)
+        return self._emitter.calls
 
-            args_json = json.dumps(args, ensure_ascii=False)
-            results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
+    def feed(self, text: str) -> list[dict]:
+        deltas = []
+        if self._state == "invalid":
+            return deltas
+        self._buf += text
+        while self._buf:
+            if self._state == "value":
+                match = _VALUE_BOUNDARY.search(self._buf)
+                if not match:
+                    # Hold only the suffix that could finish a delimiter next time.
+                    start = self._buf.rfind("<")
+                    if start < 0 or not any(
+                        tag.startswith(self._buf[start:]) for tag in _VALUE_ENDS
+                    ):
+                        start = len(self._buf)
+                    self._emitter.value_text(self._buf[:start], deltas)
+                    self._buf = self._buf[start:]
+                    break
+                self._emitter.value_text(self._buf[: match.start()], deltas)
+                tag = match.group()
+                self._buf = self._buf[match.end() :]
+            else:
+                self._buf = self._buf.lstrip()
+                if not self._buf:
+                    break
+                if not self._buf.startswith("<"):
+                    self._state = "invalid"
+                    self._buf = ""
+                    break
+                end = self._buf.find(">")
+                if end < 0:
+                    break
+                tag = self._buf[: end + 1]
+                self._buf = self._buf[end + 1 :]
 
-    xlogger.debug(
-        f"qwen3_coder: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
-    return results
+            if self._state == "outside" and tag == TOOLCALL_START:
+                self._state = "expect_function"
+            elif self._state in ("expect_function", "after_function") and (
+                m := _FUNCTION_OPEN.fullmatch(tag)
+            ):
+                self._emitter.open_call(m[1], deltas)
+                self._state = "function"
+            elif self._state == "function" and (m := _PARAMETER_OPEN.fullmatch(tag)):
+                self._emitter.open_param(m[1], deltas)
+                self._state = "value"
+            elif self._state == "value" and tag == _PARAMETER_END:
+                self._emitter.close_param(deltas)
+                self._state = "function"
+            elif self._state == "function" and tag == _FUNCTION_END:
+                self._emitter.close_call(deltas)
+                self._state = "after_function"
+            elif self._state == "after_function" and tag == TOOLCALL_END:
+                self._state = "outside"
+            else:
+                self._state = "invalid"
+                self._buf = ""
+                break
+        return deltas
 
 
 def parse_complete_toolcalls(text, param_types):
-    return parse_toolcalls(text, param_types, complete=True)
+    parser = QwenToolCallParser(param_types)
+    parser.feed(text)
+    return parser.finish()
+
+
+def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
+    # Standalone callers may supply the function body without its tool-channel wrapper.
+    if text.lstrip().startswith("<function="):
+        text = TOOLCALL_START + text + TOOLCALL_END
+    return parse_complete_toolcalls(text, param_types)
 
 
 def call_grammar(functions):
