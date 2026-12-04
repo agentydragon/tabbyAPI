@@ -116,8 +116,8 @@ def _merge_stream_results(results: List[dict]) -> dict:
 class JobPhases:
     """
     The two sets of swappable settings of a running job: one for the model's
-    reasoning block, one for the rest of the response. Grammar filters belong
-    to the content phase only, so reasoning stays free-form.
+    reasoning block, one for the rest of the response. This owns the filters
+    that switch with the phase. The native tool grammar stays on the job.
     """
 
     job: Any
@@ -782,6 +782,7 @@ class ExllamaV3Container:
             self.reasoning_end_token,
         )
         self.tool_calls_in_reasoning = kwargs.get("tool_calls_in_reasoning", True)
+        self.constrain_tool_calls = kwargs.get("constrain_tool_calls", False)
 
         # Reasoning budget defaults, overridable per request
         self.reasoning_budget_tokens = kwargs.get("reasoning_budget_tokens")
@@ -1767,6 +1768,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        lark_grammar: Optional[str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """
         Generates a response iteratively (streaming) for a given prompt.
@@ -1786,6 +1788,7 @@ class ExllamaV3Container:
             channel_parser: The caller's ChannelStreamParser, for a response
                 of headed messages that has yet to reach its content, where
                 grammar filters wait for the first content message.
+            lark_grammar: Optional native tool-call grammar supplied by the chat handler.
             label: Short name for the request in console logs.
             return_logits: Attach the raw logits of each generated position to
                 its chunk ("logits", shape (1, n, vocab)), for callers that read
@@ -1821,6 +1824,7 @@ class ExllamaV3Container:
                 channel_parser=channel_parser,
                 label=label,
                 return_logits=return_logits,
+                lark_grammar=lark_grammar,
             ):
                 yield generation_chunk
         finally:
@@ -2455,6 +2459,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        lark_grammar: Optional[str] = None,
     ):
         """
         Create generator function for prompt completion.
@@ -2521,6 +2526,13 @@ class ExllamaV3Container:
             )
             for prompt in prompts
         ]
+        # A healed prompt token can emit a suffix without consulting or
+        # advancing the engine's filters.
+        token_healing = (
+            not lark_grammar
+            and bool(params.token_healing)
+            and self._can_heal(input_ids[0], stop_conditions)
+        )
 
         # The first index will always be the positive prompt
         context_len = input_ids[0].size(dim=-1)
@@ -2547,14 +2559,12 @@ class ExllamaV3Container:
             label,
         )
 
-        # Grammar filters constrain the content only. With a caller tracking
-        # reasoning they come into force when the content begins: armed by the
-        # engine on the end-of-reasoning token if the tag is one token, else
-        # swapped in by set_generation_phase. Otherwise from the first token
-        # Formats made of headed messages have no such tag, and the filters
-        # open on the header of the first content message instead
+        # The native tool grammar covers reasoning and content in one filter
+        # so the engine can constrain the first content token, even in a
+        # speculative window. Response grammars still use the phase switch.
         trigger_token_id = None
-        constrained = params.json_schema or params.regex_pattern or params.grammar_string
+        grammar_string = lark_grammar or params.grammar_string
+        constrained = params.json_schema or params.regex_pattern or grammar_string
         if constrained and channel_parser:
             grammar_handler.gate = MessageGate(
                 message_token=self.tokenizer.single_id(channel_parser.CONTENT_OPENER),
@@ -2563,9 +2573,14 @@ class ExllamaV3Container:
                 ),
                 opens_content=channel_parser.opens_content,
             )
-        elif constrained and reasoning_phase and getattr(self, "reasoning", False):
-            if self.reasoning_end_token:
-                trigger_token_id = self.tokenizer.single_id(self.reasoning_end_token)
+        elif (
+            constrained
+            and not lark_grammar
+            and reasoning_phase
+            and getattr(self, "reasoning", False)
+            and self.reasoning_end_token
+        ):
+            trigger_token_id = self.tokenizer.single_id(self.reasoning_end_token)
 
         if params.json_schema:
             # After a reasoning block the model expects to start on a new line
@@ -2581,9 +2596,12 @@ class ExllamaV3Container:
                 params.regex_pattern, self.tokenizer, trigger_token_id=trigger_token_id
             )
 
-        if params.grammar_string:
+        if grammar_string:
             grammar_handler.add_grammar_filter(
-                params.grammar_string, self.tokenizer, trigger_token_id=trigger_token_id
+                grammar_string,
+                self.tokenizer,
+                trigger_token_id=trigger_token_id,
+                lark=lark_grammar is not None,
             )
 
         content_banned = list(params.banned_strings or [])
@@ -2599,7 +2617,7 @@ class ExllamaV3Container:
                 reasoning_sampler=reasoning_sampler,
                 content_banned=content_banned,
                 reasoning_banned=reasoning_banned,
-                content_filters=list(grammar_handler.filters),
+                content_filters=[] if lark_grammar else list(grammar_handler.filters),
                 reasoning=reasoning_phase,
                 engine_trigger=trigger_token_id is not None,
                 gated=grammar_handler.gate is not None,
@@ -2619,7 +2637,7 @@ class ExllamaV3Container:
                 xlogger.warning(
                     f"{label}: a stop string or banned string contains the end-of-reasoning "
                     f"tag {self.reasoning_end_token!r} ({shown}). The switch from reasoning "
-                    "settings to content settings, including any grammar, relies on seeing "
+                    "settings to content settings relies on seeing "
                     "that tag and may come late or not at all."
                 )
 
@@ -2639,9 +2657,9 @@ class ExllamaV3Container:
             settings.append(("json_schema", True))
         if params.regex_pattern:
             settings.append(("regex_pattern", True))
-        if params.grammar_string:
+        if grammar_string:
             settings.append(("grammar_string", True))
-        if params.token_healing:
+        if token_healing:
             settings.append(("token_healing", True))
         if params.logprobs or params.top_logprobs:
             settings.append(("logprobs", max(params.logprobs or 0, params.top_logprobs or 0)))
@@ -2672,10 +2690,7 @@ class ExllamaV3Container:
                 input_ids=input_ids,
                 max_new_tokens=max_tokens,
                 min_new_tokens=unwrap(params.min_tokens, 0),
-                token_healing=(
-                    unwrap(params.token_healing, False)
-                    and self._can_heal(input_ids[0], stop_conditions)
-                ),
+                token_healing=token_healing,
                 decode_special_tokens=True,
                 stop_conditions=stop_conditions,
                 banned_strings=reasoning_banned if in_reasoning else content_banned,
@@ -2687,7 +2702,9 @@ class ExllamaV3Container:
                 stop_on_loop=bool(params.loop_detect),
                 filters=(
                     []
-                    if in_reasoning and not (phases.engine_trigger or phases.gated)
+                    if in_reasoning
+                    and phases.content_filters
+                    and not (phases.engine_trigger or phases.gated)
                     else grammar_handler.filters
                 ),
             )

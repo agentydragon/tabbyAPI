@@ -167,3 +167,14 @@ def parse_complete_toolcalls(text, param_types):
             )
         )
     return results
+
+
+def tool_call_body_rules(functions):
+    names = " | ".join(json.dumps(json.dumps(fn.name, ensure_ascii=False)) for fn in functions)
+    return [
+        r'body: "{" ws (name ws "," ws arguments | arguments ws "," ws name) ws "}"',
+        r'name: "\"name\"" ws ":" ws NAME',
+        f"NAME: {names}",
+        r'arguments: "\"arguments\"" ws ":" ws object',
+        'object: %json {"type":"object"}',
+    ]

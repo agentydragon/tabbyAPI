@@ -371,6 +371,10 @@ model:
   # docs for the supported formats. Leave blank to disable tool call parsing.
   tool_format: auto
 
+  # Apply a sampling grammar to chat requests that enable tools (default: false).
+  # Supported tool formats: Hermes and Qwen3-Coder, including their aliases.
+  constrain_tool_calls: false
+
   # Parse responses in the Harmony message format (gpt-oss models).
   # Auto-detected from the model's special tokens by default; set to true or false
   # to override. Setting 'tool_format: harmony' is equivalent to setting this to true.

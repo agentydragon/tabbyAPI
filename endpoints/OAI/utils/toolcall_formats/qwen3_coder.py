@@ -1,7 +1,9 @@
+import json
 import re
 
+from common.errors import GrammarParseError
 from endpoints.OAI.types.tools import ToolCall
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, excluding
 from endpoints.OAI.utils.toolcall_stream import ToolCallDeltaEmitter
 
 """
@@ -143,3 +145,22 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     if text.lstrip().startswith("<function="):
         text = TOOLCALL_START + text + TOOLCALL_END
     return parse_complete_toolcalls(text, param_types)
+
+
+def tool_call_body_rules(functions):
+    def tag_name(name):
+        if not re.fullmatch(r"[^<>\s=]+", name):
+            raise GrammarParseError(f"Cannot represent {name!r} as a Qwen tool tag.")
+        return name
+
+    names = " | ".join(json.dumps("<function=" + tag_name(fn.name) + ">") for fn in functions)
+    return [
+        f"function_open: {names}",
+        'body: function_open ws parameter* "</function>"',
+        'parameter: "<parameter=" KEY ">" value ws',
+        "KEY: /[^<>\\s=]+/",
+        # RAW admits the ordinary spelling; tool_open also admits the added token.
+        "value: (RAW tool_open)* value_end",
+        'value_end[lazy]: RAW "</parameter>"',
+        "RAW: " + excluding(*_VALUE_ENDS),
+    ]

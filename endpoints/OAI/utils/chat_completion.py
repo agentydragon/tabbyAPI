@@ -61,6 +61,7 @@ from endpoints.OAI.utils.tools import (
     parse_complete_tool_calls,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
+from endpoints.OAI.utils.toolcall_grammar import reasoning_token_ids, tool_call_grammar
 from endpoints.OAI.utils.common_ import aggregate_usage_stats, get_timings, get_usage_stats
 
 
@@ -856,6 +857,7 @@ async def _chat_stream_collector(
     requires_call = choice == "required" or isinstance(choice, NamedToolChoice)
     finished_calls = []
     tools_enabled = bool(params.tools) and choice != "none"
+    constrain_calls = tools_enabled and mc.constrain_tool_calls
 
     # A continued message is left open by the prompt, its header already passed
     initial_channel = None
@@ -893,7 +895,7 @@ async def _chat_stream_collector(
             tool_start=t_tool_start if use_tool else None,
             tool_end=t_tool_end if use_tool else None,
             start_in_reasoning=start_in_reasoning_mode,
-            tool_calls_in_reasoning=mc.tool_calls_in_reasoning,
+            tool_calls_in_reasoning=mc.tool_calls_in_reasoning and not constrain_calls,
             consume_tool_frame=make_tool_frame_consumer(tool_format, tool_parser)
             if use_tool
             else None,
@@ -934,6 +936,33 @@ async def _chat_stream_collector(
     collected_logprobs = []
 
     try:
+        lark_grammar = None
+        if constrain_calls:
+            if params.json_schema or params.regex_pattern or params.grammar_string:
+                raise GrammarParseError(
+                    "Constrained tool calls cannot be combined with a response grammar."
+                )
+            if budget_injection is not None:
+                # ExLlama suspends the job's filters when forcing the budget message.
+                raise GrammarParseError("Constrained calls cannot force a reasoning budget.")
+            if params.response_prefix or params.continue_final_message:
+                raise GrammarParseError("Constrained calls require a new assistant message.")
+            reasoning_start = reasoning_end = None
+            if isinstance(parser, TagStreamParser):
+                reasoning_start, reasoning_end = parser.reasoning_start, parser.reasoning_end
+                if (reasoning_start or parser.in_reasoning) and not reasoning_end:
+                    raise GrammarParseError("Constrained calls require a reasoning-end marker.")
+            lark_grammar = tool_call_grammar(
+                params,
+                tool_format,
+                mc.tokenizer.single_id,
+                reasoning_start=reasoning_start,
+                reasoning_end=reasoning_end,
+                reasoning_tokens=reasoning_token_ids(mc.tokenizer, reasoning_end)
+                if reasoning_end
+                else (),
+                start_in_reasoning=parser.in_reasoning,
+            )
         new_generation = mc.stream_generate(
             request_id,
             prompt,
@@ -943,6 +972,7 @@ async def _chat_stream_collector(
             reasoning_phase=phase_applied,
             channel_parser=channel_parser,
             label=label,
+            lark_grammar=lark_grammar,
         )
         generation = {"index": task_idx}
         async for generation in new_generation:
