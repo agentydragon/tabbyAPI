@@ -58,6 +58,7 @@ def tool_call_grammar(
     rules = [f"start: {start}"]
     rules += [
         "ws: /[ \\t\\r\\n]*/",
+        f"tool_open: {marker(opening)}",
         f"call: header ws body ws {marker(closing)}",
     ]
     if auto:
@@ -68,7 +69,7 @@ def tool_call_grammar(
         token_id = single_id(opening)
         rules.append(f"header: {thought}{_marker_end('word_header', 'TEXT', token_id)}")
     else:
-        rules.append(f"header: {marker(opening)}")
+        rules.append("header: tool_open")
 
     if can_open_thought or start_in_reasoning:
         end_id = single_id(reasoning_end)

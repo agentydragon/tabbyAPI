@@ -159,6 +159,8 @@ def tool_call_body_rules(functions):
         'body: function_open ws parameter* "</function>"',
         'parameter: "<parameter=" KEY ">" value ws',
         "KEY: /[^<>\\s=]+/",
-        'value[lazy]: RAW "</parameter>"',
-        "RAW: " + excluding("</parameter>", "</function>", TOOLCALL_START, TOOLCALL_END),
+        # RAW admits the ordinary spelling; tool_open also admits the added token.
+        "value: (RAW tool_open)* value_end",
+        'value_end[lazy]: RAW "</parameter>"',
+        "RAW: " + excluding(*_VALUE_ENDS),
     ]

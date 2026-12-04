@@ -826,9 +826,8 @@ async def _chat_stream_collector(
     choice = params.tool_choice
     requires_call = choice == "required" or isinstance(choice, NamedToolChoice)
     finished_calls = []
-    constrain_calls = (
-        bool(params.tools) and params.tool_choice != "none" and mc.constrain_tool_calls
-    )
+    tools_enabled = bool(params.tools) and choice != "none"
+    constrain_calls = tools_enabled and mc.constrain_tool_calls
 
     # A continued message is left open by the prompt, its header already passed
     initial_channel = None
@@ -853,7 +852,7 @@ async def _chat_stream_collector(
     else:
         tool_format = mc.tool_format
         t_tool_start, t_tool_end = get_toolcall_tags(tool_format)
-        use_tool = params.tool_choice != "none" and bool(t_tool_start)
+        use_tool = tools_enabled and bool(t_tool_start)
 
         use_think = mc.reasoning and bool(mc.reasoning_start_token)
 
@@ -969,6 +968,12 @@ async def _chat_stream_collector(
                             raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
                         events += parser.feed(parser.tool_end)
                 events += parser.finish()
+                if (
+                    finish_reason == "stop"
+                    and isinstance(parser, ChannelStreamParser)
+                    and parser.incomplete_tool_header
+                ):
+                    raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
 
             delta_reasoning = ""
             delta_content = ""

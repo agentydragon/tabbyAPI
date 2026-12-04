@@ -302,6 +302,39 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                     frames, result = await run_collector(mc, make_request(), streaming=stream)
                     self.assertIsInstance(frames[-1] if stream else result, IncompleteToolCallError)
 
+    async def test_glimmer_second_tool_header_requires_a_body(self):
+        first = (
+            "<|start|>assistant to=tool.get_weather<|message|>"
+            '<atem:invoke name="get_weather"></atem:invoke><|eom|>'
+        )
+        for header, finish, expected in [
+            ("to=tool.lookup", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|mess", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|message|>", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|eot|>", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup", "length", "length"),
+            ("to=user<|message|>Done.", "stop", "tool_calls"),
+        ]:
+            for stream in (False, True):
+                with self.subTest(header=header, finish=finish, stream=stream):
+                    mc = make_mc(
+                        pieces(first + "<|start|>assistant " + header, 1),
+                        muse_glimmer=True,
+                        finish_reason=finish,
+                        stop_str="<|eot|>" if finish == "stop" else None,
+                        eos_reason="stop_token" if finish == "stop" else "max_new_tokens",
+                    )
+                    frames, result = await run_collector(mc, make_request(), stream)
+                    terminal = frames[-1] if stream else result
+                    if expected == "incomplete_tool_call":
+                        self.assertIsInstance(terminal, IncompleteToolCallError)
+                        self.assertEqual(terminal.eos_reason, "stop_token")
+                    else:
+                        self.assertEqual(terminal["finish_reason"], expected)
+                        calls = terminal["delta_tool_calls" if stream else "tool_calls"] or []
+                        names = [call["function"]["name"] for call in calls]
+                        self.assertEqual(names, ["get_weather"] if expected == "tool_calls" else [])
+
     async def test_native_call_controls(self):
         for fmt, text, stop in [
             ("hermes", '<tool_call>{"name":"f","arguments":{"x":1}}</tool_call>', None),
@@ -474,21 +507,25 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(reasoning, "plan")
                         self.assertEqual(content, "intro" if consumed else "introdone")
 
-    async def test_lone_tool_close_tag_is_prose(self):
-        prose = f"The closing tag is {TC_E}."
+    async def test_tool_delimiters_in_prose(self):
         for fmt in ("hermes", "qwen3_coder"):
-            for streaming in (False, True):
-                with self.subTest(fmt=fmt, streaming=streaming):
-                    mc = make_mc(pieces(prose, 1), tool_format=fmt)
-                    frames, result = await run_collector(mc, make_request(), streaming)
-                    choice = frames[-1] if streaming else result
-                    self.assertEqual(choice["finish_reason"], "stop")
-                    if streaming:
-                        self.assertFalse(any(f["delta_tool_calls"] for f in frames))
-                        self.assertEqual("".join(f["delta_content"] for f in frames), prose)
-                    else:
-                        self.assertEqual(choice["tool_calls"], [])
-                        self.assertEqual(choice["content"], prose)
+            for params, prose in [
+                (make_request(), f"The closing tag is {TC_E}."),
+                (make_request(tools=None, tool_choice=None), f"Wrap calls in {TC_S} and {TC_E}."),
+                (make_request(tools=[], tool_choice=None), f"Wrap calls in {TC_S} and {TC_E}."),
+            ]:
+                for streaming in (False, True):
+                    with self.subTest(fmt=fmt, streaming=streaming, tools=params.tools):
+                        mc = make_mc(pieces(prose, 1), tool_format=fmt)
+                        frames, result = await run_collector(mc, params, streaming)
+                        choice = frames[-1] if streaming else result
+                        self.assertEqual(choice["finish_reason"], "stop")
+                        if streaming:
+                            self.assertFalse(any(f["delta_tool_calls"] for f in frames))
+                            self.assertEqual("".join(f["delta_content"] for f in frames), prose)
+                        else:
+                            self.assertEqual(choice["tool_calls"], [])
+                            self.assertEqual(choice["content"], prose)
 
     async def test_kimi_keeps_reasoning_delimiters_in_tool_arguments(self):
         args = {"city": "<think>Paris</think>"}

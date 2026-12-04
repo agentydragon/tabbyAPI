@@ -117,6 +117,25 @@ class ToolCallMaskTests(unittest.TestCase):
                 )
                 self.assertEqual(json.loads(calls[0].function.arguments), {"code": "00123"})
 
+    def test_qwen_literal_tool_opener_in_argument(self):
+        prefix = '<tool_call><function=exec><parameter=code>print("'
+        suffix = '")</parameter></function></tool_call>'
+        for marker in (["<tool_call>"], ["<", "tool", "_call", ">"]):
+            with self.subTest(marker=marker):
+                matcher = self.matcher("qwen3_5")
+                self.feed(matcher, prefix)
+                for fragment in marker:
+                    self.feed(matcher, fragment)
+                self.expect_eos(matcher, False)
+                self.feed(matcher, suffix)
+                self.expect_eos(matcher, True)
+                (call,) = parse_complete_tool_calls(
+                    prefix + "".join(marker) + suffix, "qwen3_5", {"exec": {"code": "string"}}
+                )
+                self.assertEqual(
+                    json.loads(call.function.arguments), {"code": 'print("<tool_call>")'}
+                )
+
     def test_named_tool_and_single_call(self):
         m = self.matcher(
             "qwen3_5",
