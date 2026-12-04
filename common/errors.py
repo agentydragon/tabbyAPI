@@ -18,6 +18,29 @@ class GrammarParseError(ValueError):
     """
 
 
+class IncompleteToolCallError(RuntimeError):
+    """Generation stopped inside an incomplete or malformed tool call."""
+
+    def __init__(self, tool_format: str, eos_reason: str | None):
+        super().__init__(f"Invalid or incomplete {tool_format} tool call at end of generation.")
+        self.eos_reason = eos_reason
+
+    def content(self) -> dict:
+        return {
+            "error": {
+                "message": str(self),
+                "type": "server_error",
+                "param": None,
+                "code": "incomplete_tool_call",
+                "eos_reason": self.eos_reason,
+            }
+        }
+
+
+async def incomplete_tool_call_handler(request: Request, exc: IncompleteToolCallError):
+    return JSONResponse(status_code=500, content=exc.content())
+
+
 class LoopDetectedError(RuntimeError):
     """Raised when loop detection ends a generation whose request set loop_detect_error.
 

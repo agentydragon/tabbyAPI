@@ -2333,6 +2333,9 @@ class ExllamaV3Container:
             "full_text": full_text,
         }
 
+        if eos_reason == "stop_token":
+            finish_chunk["stop_token_id"] = result.get("eos_triggering_token_id")
+
         # TODO: Add extended draft stats in backend
         if accepted_draft_tokens is not None:
             finish_chunk.update(
@@ -2500,7 +2503,6 @@ class ExllamaV3Container:
         # ) and gen_settings.token_repetition_range == -1
 
         prompts = [prompt]
-        stop_conditions = params.stop
         add_bos_token = unwrap(params.add_bos_token, self.hf_model.add_bos_token())
         add_bos_token = add_bos_token and self.bos_token_id is not None
         grammar_handler = ExLlamaV3Grammar()
@@ -2511,11 +2513,7 @@ class ExllamaV3Container:
         # Fetch EOS tokens from generation_config if they exist
         eos_tokens = self.hf_model.eos_tokens() or [self.tokenizer.eos_token_id]
 
-        stop_conditions += eos_tokens
-
-        # Include stop conditions deduced by backend tokenizer
-        stop_conditions += self.config.eos_token_id_list
-        stop_conditions = list(set(stop_conditions))
+        stop_conditions = list({*(params.stop or []), *eos_tokens, *self.config.eos_token_id_list})
 
         input_ids = [
             self.encode_prompt(
