@@ -109,6 +109,25 @@ class ToolCallMaskTests(unittest.TestCase):
         self.feed(m, "lookup><parameter=code>x</parameter></function></tool_call>")
         self.assertTrue(m.is_accepting() or m.is_stopped())
 
+    def test_qwen_constrains_syntax_independently_of_argument_schema(self):
+        req = self.request()
+        req.tools[0].function.parameters = {
+            "type": "object",
+            "properties": {
+                "first": {"type": "string", "pattern": "^a"},
+                "second": {"$ref": "#/$defs/value"},
+            },
+            "$defs": {"value": {"type": "integer"}},
+        }
+        matcher = LLMatcher(self.ll, tool_call_grammar(req, "qwen3_5", self.tokens.token_to_id))
+        self.feed(
+            matcher,
+            "<tool_call><function=exec><parameter=second>42</parameter><parameter=first>arbitrary",
+        )
+        self.expect_eos(matcher, False)
+        self.feed(matcher, "</parameter></function></tool_call>")
+        self.expect_eos(matcher, True)
+
     def test_reject_unsupported_format(self):
         with self.assertRaises(GrammarParseError):
             self.matcher("mistral")

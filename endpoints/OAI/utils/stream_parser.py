@@ -218,6 +218,9 @@ class ChannelStreamParser:
     def tool_message_end(self) -> str:
         return self._TOOL_END
 
+    def accepts_tool_stop(self, token: Optional[str]) -> bool:
+        return token == self._TOOL_END
+
     @property
     def structural_tokens(self) -> List[str]:
         return self._TOKENS
@@ -386,6 +389,9 @@ class GlimmerStreamParser(ChannelStreamParser):
 
     _TOKENS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
     _TOOL_END = "<|eom|>"
+
+    def accepts_tool_stop(self, token: Optional[str]) -> bool:
+        return token in ("<|eom|>", "<|eot|>")
 
     def _resolve_channel(self, header: str, opener: str) -> str:
         recipient = re.search(r"\bto=([^\s<]+)", header)

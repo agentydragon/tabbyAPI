@@ -955,14 +955,16 @@ async def _chat_stream_collector(
 
             events = parser.feed(text) if text else []
             if finish_reason:
-                # The backend omits the token/string that stopped generation.
-                if (
-                    isinstance(parser, TagStreamParser)
-                    and parser.in_tool
-                    and parser.tool_end
-                    and generation.get("stop_str") == parser.tool_end
-                ):
-                    events += parser.feed(parser.tool_end)
+                # Stop tokens are consumed by the backend and omitted from text.
+                if finish_reason == "stop" and parser.in_tool:
+                    stop = generation.get("stop_str")
+                    if isinstance(parser, ChannelStreamParser):
+                        if not parser.accepts_tool_stop(stop):
+                            raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                    elif parser.tool_end:
+                        if stop != parser.tool_end:
+                            raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                        events += parser.feed(parser.tool_end)
                 events += parser.finish()
 
             delta_reasoning = ""

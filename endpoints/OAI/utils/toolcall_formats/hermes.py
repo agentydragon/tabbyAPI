@@ -3,7 +3,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 Hermes-style JSON tool calls: Qwen2.5 / Qwen3 (original), SmolLM3, Nous Hermes
@@ -84,15 +84,38 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
     return results
 
 
-def call_grammar(functions):
-    # Selecting the name also selects its argument schema.
-    rules = ["body: " + " | ".join(f"fn{i}" for i in range(len(functions)))]
-    for i, fn in enumerate(functions):
-        # Compile each argument schema at its own root, so local $ref values resolve there.
-        name = json.dumps(json.dumps(fn.name, ensure_ascii=False))
-        rules.append(
-            rf'fn{i}: "{{" ws "\"name\"" ws ":" ws {name} ws "," ws '
-            rf'"\"arguments\"" ws ":" ws args{i} ws "}}"'
+def parse_complete_toolcalls(text, param_types):
+    results = []
+    for match in complete_matches(_OUTER, text):
+        block = match.group(1).strip()
+        # Preserve the fenced JSON some Hermes models emit.
+        if block.startswith("```"):
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", block, re.DOTALL)
+            if not fenced:
+                return []
+            block = fenced.group(1)
+        call = json.loads(block)
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+            return []
+        args = call.get("arguments", call.get("parameters", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            return []
+        results.append(
+            ToolCall(
+                function=Tool(name=call["name"], arguments=json.dumps(args, ensure_ascii=False))
+            )
         )
-        rules.append(f"args{i}: %json " + json.dumps(fn.parameters))
-    return rules
+    return results
+
+
+def call_grammar(functions):
+    names = " | ".join(json.dumps(json.dumps(fn.name, ensure_ascii=False)) for fn in functions)
+    return [
+        r'body: "{" ws (name ws "," ws arguments | arguments ws "," ws name) ws "}"',
+        r'name: "\"name\"" ws ":" ws NAME',
+        f"NAME: {names}",
+        r'arguments: "\"arguments\"" ws ":" ws object',
+        'object: %json {"type":"object"}',
+    ]

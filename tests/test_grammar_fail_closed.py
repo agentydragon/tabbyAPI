@@ -1,3 +1,6 @@
+import json
+import os
+from tempfile import TemporaryDirectory
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +12,10 @@ from fastapi import HTTPException
 pytest.importorskip("exllamav3")
 
 from backends.exllamav3.grammar import ExLlamaV3Grammar  # noqa: E402
+from exllamav3 import Tokenizer
+from tokenizers import Tokenizer as HFTokenizer, models, pre_tokenizers, decoders
+from endpoints.OAI.types.chat_completion import ChatCompletionRequest
+from endpoints.OAI.utils.toolcall_grammar import tool_call_grammar
 from common import model
 from common.errors import GrammarParseError
 from endpoints.Kobold.utils import generation as kobold_generation
@@ -94,6 +101,73 @@ class GrammarParseErrorUnitTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     self.handler.add_json_schema_filter({"type": "object"}, self.tokenizer)
         self.assertNotIsInstance(raised.exception, GrammarParseError)
+
+
+class NativeToolFilterTests(unittest.TestCase):
+    def test_checkpoint_stop_tokens_through_exllamav3_filter(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(os.environ.get("TABBY_TEST_MODEL_DIR", tmp))
+            if path == Path(tmp):
+                alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+                tokenizer = HFTokenizer(models.BPE({s: i for i, s in enumerate(alphabet)}, []))
+                tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(
+                    add_prefix_space=False, use_regex=False
+                )
+                tokenizer.decoder = decoders.ByteLevel()
+                special = ["<|endoftext|>", "<|im_end|>", "<tool_call>", "</tool_call>"]
+                tokenizer.add_special_tokens(special)
+                tokenizer.save(str(path / "tokenizer.json"))
+                (path / "added_tokens.json").write_text(
+                    json.dumps({name: tokenizer.token_to_id(name) for name in special})
+                )
+                primary, extra = (tokenizer.token_to_id(t) for t in ("<|endoftext|>", "<|im_end|>"))
+                (path / "config.json").write_text(json.dumps({"eos_token_id": primary}))
+                (path / "generation_config.json").write_text(
+                    json.dumps({"eos_token_id": [extra, primary]})
+                )
+
+            config = json.loads((path / "config.json").read_text())
+            config = config.get("text_config", config)
+            ids = config["eos_token_id"]
+            ids = ids if isinstance(ids, list) else [ids]
+            # Only supply weight-independent model metadata. ExLlama's tokenizer
+            # discovers the generation-config EOS IDs itself, as on model load.
+            tokenizer = Tokenizer.from_config(
+                SimpleNamespace(
+                    directory=str(path),
+                    eos_token_id=ids[0],
+                    eos_token_id_list=ids.copy(),
+                    bos_token_id=config.get("bos_token_id"),
+                    pad_token_id=config.get("pad_token_id"),
+                )
+            )
+            expected = json.loads((path / "generation_config.json").read_text())["eos_token_id"]
+            stops = set(ids) | set(expected if isinstance(expected, list) else [expected])
+            req = ChatCompletionRequest(
+                messages=[], tools=[{"type": "function", "function": {"name": "exec"}}]
+            )
+            for fmt, head, tail in [
+                ("qwen3_coder", "<function=exec><parameter=code>x", "</parameter></function>"),
+                ("hermes", '{"name":"exec","arguments":{"code":"x', '"}}'),
+            ]:
+                handler = ExLlamaV3Grammar()
+                handler.add_grammar_filter(
+                    tool_call_grammar(req, fmt, tokenizer.single_id), tokenizer, lark=True
+                )
+                (lmfilter,) = handler.filters
+                for part, allowed in [
+                    ("<tool_call>" + head, False),
+                    (tail, False),
+                    ("</tool_call>", True),
+                ]:
+                    for token in tokenizer.tokenizer.encode(part, add_special_tokens=False).ids:
+                        lmfilter.feed(token)
+                    mask = lmfilter.get_next_logit_mask()[0]
+                    for token in stops:
+                        with self.subTest(fmt=fmt, part=part, token=token):
+                            self.assertEqual(
+                                bool(int(mask[token // 32]) & (1 << (token % 32))), allowed
+                            )
 
 
 class GrammarParseErrorEndpointTests(unittest.IsolatedAsyncioTestCase):
