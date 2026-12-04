@@ -1,22 +1,24 @@
 """
 Wiring tests for incremental tool_calls delta streaming in
 _chat_stream_collector: fragment frames are emitted while generating, the
-authoritative end-of-stream parse is skipped when fragments were streamed
-(and kept as fallback when they were not), non-streaming and non-qwen
-backends are unaffected.
+terminal validation agrees across streaming and non-streaming responses,
+and a partial call never receives a success signal.
 
 The backend container is mocked, following the mock style of the other
 unit tests in this directory.
 """
 
 import asyncio
+import json
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+from common.errors import IncompleteToolCallError
 
 from endpoints.OAI.types.chat_completion import ChatCompletionMessage, ChatCompletionRequest
 from endpoints.OAI.utils import chat_completion as cc
-from endpoints.OAI.utils.toolcall_formats import qwen3_coder
 from endpoints.OAI.utils.tools import get_toolcall_tags
 
 LT, GT = chr(60), chr(62)
@@ -39,20 +41,21 @@ def tool_text():
 
 
 def expected_args():
-    return qwen3_coder.parse_toolcalls(tool_text())[0].function.arguments
+    return json.dumps({"city": CITY})
 
 
 def pieces(text, n=5):
     return [text[i : i + n] for i in range(0, len(text), n)]
 
 
-def make_mc(chunks, **overrides):
+def make_mc(chunks, finish_reason="stop", eos_reason="eot", stop_str=None, **overrides):
     mc = SimpleNamespace(
         harmony=False,
         muse_glimmer=False,
         inkling=False,
         tool_format="qwen3_coder",
         reasoning=True,
+        start_in_reasoning="never",
         reasoning_start_token=RS,
         reasoning_end_token=RE,
         reasoning_budget_tokens=None,
@@ -63,7 +66,12 @@ def make_mc(chunks, **overrides):
     async def stream_generate(*args, **kwargs):
         for chunk in chunks:
             yield {"text": chunk, "token_ids": [1] * max(1, len(chunk) // 4)}
-        yield {"text": "", "finish_reason": "stop", "eos_reason": "eot"}
+        yield {
+            "text": "",
+            "finish_reason": finish_reason,
+            "eos_reason": eos_reason,
+            "stop_str": stop_str,
+        }
 
     mc.stream_generate = stream_generate
     mc.constrain_generation_output = lambda *a, **k: False
@@ -96,12 +104,12 @@ def make_request(**kwargs):
     return ChatCompletionRequest(**kwargs)
 
 
-async def run_collector(mc, params, streaming=True):
+async def run_collector(mc, params, streaming=True, start_in_reasoning=False):
     queue = asyncio.Queue() if streaming else None
     with patch.object(cc, "model") as mocked:
         mocked.container = mc
         result = await cc._chat_stream_collector(
-            0, queue, "req-1", "PROMPT", params, False, None, streaming, None
+            0, queue, "req-1", "PROMPT", params, start_in_reasoning, None, streaming, None
         )
     frames = []
     if queue is not None:
@@ -137,24 +145,214 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ids), 1)
         self.assertTrue(ids[0].startswith("call_"))
 
-        # final frame: finish reason set, authoritative parse skipped
+        # The terminal frame confirms the call without resending the streamed arguments.
         final = frames[-1]
         self.assertEqual(final["finish_reason"], "tool_calls")
         self.assertEqual(final["delta_tool_calls"], "")
 
-    async def test_fallback_when_streamer_emits_nothing(self):
-        # tool-channel text without any function block: full_tool is
-        # non-empty but the streamer produces no fragments, so the
-        # authoritative end-of-stream parse still runs
+    async def test_report_invalid_frame_when_streamer_emits_nothing(self):
         chunks = pieces(RS + RE) + pieces(TC_S + "just noise" + TC_E)
         mc = make_mc(chunks)
 
         frames, _ = await run_collector(mc, make_request())
 
-        self.assertFalse([f for f in frames if f.get("delta_tool_calls")])
-        final = frames[-1]
-        self.assertEqual(final["finish_reason"], "tool_calls")
-        self.assertEqual(final["delta_tool_calls"], [])  # authoritative parse: none
+        self.assertIsInstance(frames[-1], IncompleteToolCallError)
+        self.assertEqual(frames[-1].content()["error"]["code"], "incomplete_tool_call")
+
+    async def test_qwen_alias_parses_once_in_both_modes(self):
+        text = tool_text() + tool_text().replace(CITY, "Tokyo")
+        for chunk_size in (1, 5, len(text)):
+            with self.subTest(chunk_size=chunk_size):
+                chunks = pieces(text, chunk_size)
+                with patch.object(cc, "parse_complete_tool_calls", side_effect=AssertionError):
+                    frames, _ = await run_collector(
+                        make_mc(chunks, tool_format="qwen3_5"), make_request()
+                    )
+                    _, result = await run_collector(
+                        make_mc(chunks, tool_format="qwen3_5"), make_request(), streaming=False
+                    )
+                arguments = ["", ""]
+                for frame in frames:
+                    for delta in frame.get("delta_tool_calls") or []:
+                        arguments[delta["index"]] += delta["function"]["arguments"]
+                self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                self.assertEqual(
+                    arguments, [call["function"]["arguments"] for call in result["tool_calls"]]
+                )
+                self.assertEqual(
+                    [json.loads(arg) for arg in arguments], [{"city": CITY}, {"city": "Tokyo"}]
+                )
+
+    async def test_reasoning_markers_are_literal_inside_qwen_arguments(self):
+        value = "a<think>b</think>c"
+        turn = "<think>plan</think>" + tool_text().replace(CITY, value) + "done"
+        args = json.dumps({"city": value})
+        for split in range(len(turn) + 1):
+            with self.subTest(split=split):
+                chunks = [turn[:split], turn[split:]]
+                mc = make_mc(
+                    chunks, reasoning_start_token="<think>", reasoning_end_token="</think>"
+                )
+                frames, _ = await run_collector(mc, make_request())
+                _, result = await run_collector(mc, make_request(), streaming=False)
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+                self.assertEqual(result["reasoning_content"], "plan")
+                self.assertEqual(result["content"], "done")
+                self.assertEqual(result["tool_calls"][0]["function"]["arguments"], args)
+                self.assertEqual(
+                    "".join(f.get("delta_reasoning_content", "") for f in frames), "plan"
+                )
+                self.assertEqual("".join(f.get("delta_content", "") for f in frames), "done")
+                self.assertEqual(
+                    "".join(
+                        d["function"]["arguments"]
+                        for f in frames
+                        for d in f.get("delta_tool_calls") or []
+                    ),
+                    args,
+                )
+
+    async def test_valid_first_call_cannot_hide_truncated_second(self):
+        for fmt, first, partial in [
+            ("qwen3_coder", tool_text(), tool_text().split("</parameter>")[0]),
+            (
+                "hermes",
+                '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>',
+                '<tool_call>{"name":"get_weather","arguments":{"city":"Pa',
+            ),
+        ]:
+            for finish, eos in [("length", "max_new_tokens"), ("stop", "stop_token")]:
+                with self.subTest(fmt=fmt, finish=finish):
+                    mc = make_mc(
+                        pieces(first + partial),
+                        finish,
+                        eos,
+                        tool_format=fmt,
+                    )
+                    _, result = await run_collector(mc, make_request(), streaming=False)
+                    if finish == "stop":
+                        self.assertIsInstance(result, IncompleteToolCallError)
+                    else:
+                        self.assertEqual(
+                            (result["finish_reason"], result["tool_calls"]), ("length", [])
+                        )
+                    for usage in [True, False]:
+                        request = SimpleNamespace(state=SimpleNamespace(id="request"))
+                        params = make_request(stream=True, stream_options={"include_usage": usage})
+                        with patch.object(cc, "model") as model:
+                            model.container = mc
+                            stream = cc.stream_generate_chat_completion(
+                                "PROMPT", None, params, request, Path("model"), AsyncMock()
+                            )
+                            frames = [f async for f in stream]
+                        if finish == "stop":
+                            error = json.loads(frames[-1])["error"]
+                            self.assertEqual(
+                                (error["code"], error["eos_reason"]), ("incomplete_tool_call", eos)
+                            )
+                        else:
+                            self.assertEqual(frames[-1], "[DONE]")
+                            choice = json.loads(frames[-2])["choices"][0]
+                            self.assertEqual(
+                                (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
+                            )
+
+    async def test_required_call_when_generation_stops_in_reasoning(self):
+        named = {"type": "function", "function": {"name": "get_weather"}}
+        for stream in (False, True):
+            for choice in ("required", named, "auto"):
+                for finish in ("stop", "length"):
+                    with self.subTest(stream=stream, choice=choice, finish=finish):
+                        mc = make_mc(
+                            ["thinking only"],
+                            finish_reason=finish,
+                            eos_reason="stop_token" if finish == "stop" else "max_new_tokens",
+                        )
+                        frames, result = await run_collector(
+                            mc, make_request(tool_choice=choice), stream, start_in_reasoning=True
+                        )
+                        terminal = frames[-1] if stream else result
+                        if choice != "auto" and finish == "stop":
+                            self.assertIsInstance(terminal, IncompleteToolCallError)
+                            self.assertEqual(terminal.eos_reason, "stop_token")
+                        else:
+                            self.assertEqual(terminal["finish_reason"], finish)
+
+    async def test_named_choice_checks_each_completed_call(self):
+        request = make_request(tool_choice={"function": {"name": "get_weather"}})
+        for stream in (False, True):
+            for name in ("get_weather", "other"):
+                with self.subTest(stream=stream, name=name):
+                    mc = make_mc([tool_text() + tool_text().replace("get_weather", name)])
+                    frames, result = await run_collector(mc, request, stream)
+                    terminal = frames[-1] if stream else result
+                    if name == "get_weather":
+                        self.assertEqual(terminal["finish_reason"], "tool_calls")
+                    else:
+                        self.assertIsInstance(terminal, IncompleteToolCallError)
+
+    async def test_hermes_json_strings_can_contain_turn_delimiters(self):
+        args = {
+            "city": 'escaped quote " before <think></think></tool_call><tool_call>\\',
+            "nested": [{"</tool_call>": "<think>"}],
+        }
+        frame = TC_S + json.dumps({"name": "get_weather", "arguments": args})
+        prefix = "<think>plan</think>intro"
+        for streaming in (False, True):
+            for size in (1, len(frame) + 100):
+                for consumed in (False, True):
+                    with self.subTest(streaming=streaming, size=size, consumed=consumed):
+                        text = prefix + frame + ("" if consumed else TC_E + "done")
+                        mc = make_mc(
+                            pieces(text, size),
+                            tool_format="qwen3",  # Hermes alias
+                            stop_str=TC_E if consumed else None,
+                            reasoning_start_token="<think>",
+                            reasoning_end_token="</think>",
+                        )
+                        frames, result = await run_collector(mc, make_request(), streaming)
+                        choice = frames[-1] if streaming else result
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        if streaming:
+                            (call,) = choice["delta_tool_calls"]
+                            reasoning = "".join(
+                                f.get("delta_reasoning_content", "") for f in frames
+                            )
+                            content = "".join(f.get("delta_content", "") for f in frames)
+                        else:
+                            (call,) = choice["tool_calls"]
+                            reasoning, content = choice["reasoning_content"], choice["content"]
+                        self.assertEqual(call["function"]["name"], "get_weather")
+                        self.assertEqual(json.loads(call["function"]["arguments"]), args)
+                        self.assertEqual(reasoning, "plan")
+                        self.assertEqual(content, "intro" if consumed else "introdone")
+
+    async def test_tool_delimiters_in_prose(self):
+        for fmt in ("hermes", "qwen3_coder"):
+            for params, prose in [
+                (make_request(), f"The closing tag is {TC_E}."),
+                (make_request(tools=None, tool_choice=None), f"Wrap calls in {TC_S} and {TC_E}."),
+                (make_request(tools=[], tool_choice=None), f"Wrap calls in {TC_S} and {TC_E}."),
+            ]:
+                for streaming in (False, True):
+                    with self.subTest(fmt=fmt, streaming=streaming, tools=params.tools):
+                        mc = make_mc(pieces(prose, 1), tool_format=fmt)
+                        frames, result = await run_collector(mc, params, streaming)
+                        choice = frames[-1] if streaming else result
+                        self.assertEqual(choice["finish_reason"], "stop")
+                        if streaming:
+                            self.assertFalse(any(f["delta_tool_calls"] for f in frames))
+                            self.assertEqual("".join(f["delta_content"] for f in frames), prose)
+                        else:
+                            self.assertEqual(choice["tool_calls"], [])
+                            self.assertEqual(choice["content"], prose)
+
+    async def test_backend_consumed_closing_tag(self):
+        mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")
+        frames, _ = await run_collector(mc, make_request())
+        self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
 
     async def test_tool_choice_none_keeps_old_path(self):
         chunks = pieces(RS + "thinking" + RE) + pieces(tool_text())
@@ -188,7 +386,7 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1]["finish_reason"], "stop")
 
     async def test_glimmer_backend_unaffected(self):
-        # regression: the muse_glimmer branch must define use_tool as well
+        # A plain answer can finish without entering a tool message.
         chunks = ["hello there"]
         mc = make_mc(chunks, muse_glimmer=True)
 
@@ -198,7 +396,6 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([f for f in frames if f.get("delta_tool_calls")])
 
     async def test_harmony_backend_unaffected(self):
-        # regression: harmony/glimmer branches must define use_tool
         chunks = ["hello there"]
         mc = make_mc(chunks, harmony=True)
 

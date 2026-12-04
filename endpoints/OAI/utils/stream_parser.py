@@ -1,11 +1,20 @@
 """Incremental splitting of generated text into reasoning/content/tool channels."""
 
 import re
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
 
 REASONING = "reasoning"
 CONTENT = "content"
 TOOL = "tool"
+
+
+@dataclass
+class ToolCallDeltas:
+    fragments: list[dict]
+
+
+TurnEvent = tuple[str, str] | ToolCallDeltas
 
 
 def _partial_token_len(
@@ -54,12 +63,14 @@ class TagStreamParser:
         tool_end: Optional[str] = None,
         start_in_reasoning: bool = False,
         tool_calls_in_reasoning: bool = True,
+        consume_tool_frame: Callable[[str], tuple[str | list[dict], str | None]] | None = None,
     ):
         self.reasoning_start = reasoning_start
         self.reasoning_end = reasoning_end
         self.tool_start = tool_start
         self.tool_end = tool_end
         self.tool_calls_in_reasoning = tool_calls_in_reasoning
+        self._consume_tool_frame = consume_tool_frame
 
         self.in_reasoning = start_in_reasoning
         self.in_tool = False
@@ -87,30 +98,46 @@ class TagStreamParser:
         """True while text is being routed to the content channel."""
         return not self.in_reasoning and not self.in_tool
 
-    def feed(self, text: str) -> List[Tuple[str, str]]:
-        """Consume a chunk of generated text, returning (channel, text) events."""
+    def feed(self, text: str) -> list[TurnEvent]:
+        """Route text spans and emit parsed tool deltas when a native parser is active."""
 
         self.saw_tag = False
-        events = []
+        result: list[TurnEvent] = []
+        spans = []
         self._pending += text
 
         while self._pending:
+            if self.in_tool and self._consume_tool_frame is not None:
+                # The format owns everything through the closing wrapper.
+                frame, remainder = self._consume_tool_frame(self._pending)
+                if isinstance(frame, str):
+                    self._route(frame, spans)
+                else:
+                    result.extend(_merge_events(spans))
+                    spans.clear()
+                    result.append(ToolCallDeltas(frame))
+                self._pending = remainder or ""
+                if remainder is not None:
+                    self.in_tool = False
+                    self.saw_tag = True
+                continue
+
             match = self._tag_re.search(self._pending) if self._tag_re else None
             if match:
                 i, j = match.span()
-                self._route(self._pending[:i], events)
+                self._route(self._pending[:i], spans)
                 self._pending = self._pending[j:]
-                self._handle_tag(match[0], events)
-                self.saw_tag = True
+                self.saw_tag |= self._handle_tag(match[0], spans)
             else:
                 # Hold back any suffix that is a prefix of a tag
                 hold = self._partial_tag_len()
                 emit_len = len(self._pending) - hold
-                self._route(self._pending[:emit_len], events)
+                self._route(self._pending[:emit_len], spans)
                 self._pending = self._pending[emit_len:]
                 break
 
-        return _merge_events(events)
+        result.extend(_merge_events(spans))
+        return result
 
     def finish(self) -> List[Tuple[str, str]]:
         """Flush held text at the end of generation. Held whitespace is dropped."""
@@ -145,36 +172,45 @@ class TagStreamParser:
                 self._holding_ws = False
             events.append((CONTENT, text))
 
-    def _handle_tag(self, tag: str, events: list):
-        """
-        Process a state transition. Tool tags are included in the tool channel
-        text; reasoning tags are consumed. No nesting is expected, except tool
-        calls may occur inside reasoning content.
-        """
+    def _handle_tag(self, tag: str, events: list) -> bool:
+        """Route a marker, reporting whether it changed the parser state."""
 
-        if not self.in_tool:
-            if tag == self.reasoning_start:
-                self.in_reasoning = True
-                self._holding_ws = False
-                self._held_ws = ""
-                return
-            if tag == self.reasoning_end:
-                self.in_reasoning = False
-                self._holding_ws = True
-                return
-
-        if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
-            if tag in (self.tool_start, self.tool_end):
-                # Treat tool tags inside reasoning as plain reasoning text
+        if self._consume_tool_frame is None and tag in (self.tool_start, self.tool_end):
+            if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
                 events.append((REASONING, tag))
-                return
+            else:
+                self.in_tool = tag == self.tool_start
+                events.append((TOOL, tag))
+            return True
 
-        if tag == self.tool_start:
+        if self.in_tool:
+            self._route(tag, events)
+            if tag == self.tool_end:
+                self.in_tool = False
+                return True
+            return False
+
+        if tag == self.reasoning_start:
+            self.in_reasoning = True
+            self._holding_ws = False
+            self._held_ws = ""
+            return True
+        if tag == self.reasoning_end:
+            self.in_reasoning = False
+            self._holding_ws = True
+            return True
+
+        if tag == self.tool_start and (not self.in_reasoning or self.tool_calls_in_reasoning):
             self.in_tool = True
-            events.append((TOOL, tag))
-        elif tag == self.tool_end:
-            events.append((TOOL, tag))
-            self.in_tool = False
+            if self._consume_tool_frame is not None:
+                # The native parser consumes the opening marker as part of the frame.
+                self._pending = tag + self._pending
+            else:
+                self._route(tag, events)
+            return True
+
+        self._route(tag, events)
+        return False
 
 
 class ChannelStreamParser:

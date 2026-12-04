@@ -8,7 +8,8 @@ from endpoints.OAI.types.tools import ToolSpec
 from endpoints.OAI.utils import tools as tools_module
 from endpoints.OAI.utils.toolcall_formats import glm4_5, hy3, minimax_m2, qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.common import coerce_param_value, param_types_from_tools
-from endpoints.OAI.utils.toolcall_stream import QwenToolCallDeltaStreamer, make_delta_streamer
+from endpoints.OAI.utils.toolcall_formats.qwen3_coder import QwenToolCallParser
+from endpoints.OAI.utils.tools import make_incremental_tool_parser
 
 LT, GT = chr(60), chr(62)
 
@@ -182,7 +183,7 @@ class TypedParsingTests(unittest.TestCase):
 
 
 def stream(text, param_types, n=3):
-    streamer = QwenToolCallDeltaStreamer(param_types)
+    streamer = QwenToolCallParser(param_types)
     frames = [streamer.feed(text[i : i + n]) for i in range(0, len(text), n)]
     frames = [f for f in frames if f]
     assembled = {}
@@ -241,24 +242,19 @@ class TypedStreamingTests(unittest.TestCase):
                     _, _, assembled = stream(text, self.types, n)
                     self.assertEqual(json.loads(assembled[0]["args"]), {"content": content})
 
-    def test_verify_agrees_with_the_typed_parse(self):
+    def test_finished_call_matches_typed_deltas(self):
         text = qwen_call("write_file", [("path", "123"), ("mode", "7")])
-        streamer, frames, assembled = stream(text, self.types)
-        errors = []
-        import endpoints.OAI.utils.toolcall_stream as tcs
-
-        original = tcs.xlogger.error
-        tcs.xlogger.error = lambda *a, **k: errors.append(a)
-        try:
-            streamer.verify(text, "test")
-        finally:
-            tcs.xlogger.error = original
-        self.assertEqual(errors, [])
+        parser, _, assembled = stream(text, self.types)
+        (call,) = parser.finish()
+        self.assertEqual(call.function.arguments, assembled[0]["args"])
+        self.assertEqual(json.loads(call.function.arguments), {"path": "123", "mode": 7})
 
     def test_factory(self):
-        self.assertIsInstance(make_delta_streamer("qwen3_5", self.types), QwenToolCallDeltaStreamer)
-        self.assertIsNone(make_delta_streamer("hermes", self.types))
-        self.assertIsNone(make_delta_streamer(None, self.types))
+        self.assertIsInstance(
+            make_incremental_tool_parser("qwen3_5", self.types), QwenToolCallParser
+        )
+        self.assertIsNone(make_incremental_tool_parser("hermes", self.types))
+        self.assertIsNone(make_incremental_tool_parser(None, self.types))
 
 
 class WiringTests(unittest.IsolatedAsyncioTestCase):
