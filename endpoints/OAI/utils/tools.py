@@ -305,7 +305,9 @@ def parse_toolcalls(
         return []
 
 
-def parse_complete_tool_calls(text: str, tool_format: str, param_types: dict) -> list[ToolCall]:
+def parse_complete_tool_calls(
+    text: str, tool_format: str, param_types: dict, message_end: Optional[str] = None
+) -> list[ToolCall]:
     """Let the format decide whether it consumed a complete batch."""
     parser = _get_parser(tool_format)
     if not parser:
@@ -313,10 +315,22 @@ def parse_complete_tool_calls(text: str, tool_format: str, param_types: dict) ->
     parse_complete = getattr(parser, "parse_complete_toolcalls", None)
     if parse_complete is None:
         return []
-    try:
-        calls = parse_complete(text, param_types)
-        if any(not isinstance(json.loads(call.function.arguments), dict) for call in calls):
+    # The channel parser emits one normalized terminator per tool message.
+    if message_end:
+        if not text.endswith(message_end):
             return []
+        frames = (part + message_end for part in text[: -len(message_end)].split(message_end))
+    else:
+        frames = (text,)
+    result = []
+    try:
+        for frame in frames:
+            calls = parse_complete(frame, param_types)
+            if not calls or any(
+                not isinstance(json.loads(call.function.arguments), dict) for call in calls
+            ):
+                return []
+            result.extend(calls)
     except (ValueError, TypeError, SyntaxError, RecursionError):
         return []
-    return calls
+    return result

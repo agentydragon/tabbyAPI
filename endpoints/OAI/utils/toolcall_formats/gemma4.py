@@ -2,7 +2,7 @@ import re
 import json
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 Gemma-4 - pseudo-JSON syntax
@@ -28,57 +28,43 @@ DETECT = FormatSignature(
 _CALL_PATTERN = re.compile(
     r"<\|tool_call>call:\s*([a-zA-Z0-9_.-]+)\s*\{(.*?)\}<tool_call\|>", re.DOTALL
 )
-_STRING_PATTERN = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|<\|"\|>(.*?)<\|"\|>', re.DOTALL)
-_KEY_PATTERN = re.compile(r"([a-zA-Z0-9_]+)\s*:")
+_JSON_TOKEN = re.compile(
+    r'"[^"\\]*(?:\\.[^"\\]*)*"|<\|"\|>(.*?)<\|"\|>|([a-zA-Z0-9_]+)\s*:', re.DOTALL
+)
 
 
 def _gemma_to_json(raw_args: str) -> dict:
-    if not raw_args or not raw_args.strip():
-        return {}
+    def to_json(match):
+        if match[1] is not None:
+            return json.dumps(match[1])
+        if match[2] is not None:
+            return json.dumps(match[2]) + ":"
+        return match[0]
 
-    strings = []
-
-    def repl_string(match):
-        s = match.group(0)
-        # If it's a Gemma custom string <|"|>...<|"|>
-        if s.startswith('<|"|>'):
-            # Dump the inner content using C-optimized dumps to handle JSON escaping natively
-            s = json.dumps(match.group(2))
-
-        strings.append(s)
-        # Use a token containing symbols (@) so _KEY_PATTERN won't accidentally match it
-        return f"@STR_{len(strings) - 1}@"
-
-    # 1. Protect all strings (standard and Gemma)
-    text = _STRING_PATTERN.sub(repl_string, raw_args)
-
-    # 2. Quote bare keys (e.g., key: -> "key":)
-    text = _KEY_PATTERN.sub(r'"\1":', text)
-
-    # 3. Restore strings directly into the raw JSON text
-    text = re.sub(r"@STR_(\d+)@", lambda m: strings[int(m.group(1))], text)
-
-    # 4. Ensure wrapped in braces
-    text = text.strip()
-    if not text.startswith("{"):
-        text = f"{{{text}}}"
-
-    # 5. Native parse (acts as structural validation + converts true/false/null safely)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as e:
-        xlogger.debug("gemma4: JSON decoding failed for raw args", {"text": text, "error": str(e)})
-        return {}
+    # Translate custom strings and bare keys while preserving standard JSON strings.
+    return json.loads("{" + _JSON_TOKEN.sub(to_json, raw_args) + "}")
 
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
-    results = []
+    return _parse_calls(text)
 
-    for m in _CALL_PATTERN.finditer(text):
+
+def _parse_calls(text: str, *, complete=False) -> list[ToolCall]:
+    results = []
+    matches = complete_matches(_CALL_PATTERN, text) if complete else _CALL_PATTERN.finditer(text)
+    for m in matches:
         func_name = m.group(1)
         raw_args = m.group(2)
 
-        args_dict = _gemma_to_json(raw_args)
+        try:
+            args_dict = _gemma_to_json(raw_args)
+        except json.JSONDecodeError as e:
+            if complete:
+                raise
+            xlogger.debug(
+                "gemma4: JSON decoding failed for raw args", {"text": raw_args, "error": str(e)}
+            )
+            args_dict = {}
 
         # Standardize strictly to JSON for endpoints wrapper
         args_json = json.dumps(args_dict, ensure_ascii=False)
@@ -89,3 +75,7 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         {"raw_text": text, "results": results},
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    return _parse_calls(text, complete=True)

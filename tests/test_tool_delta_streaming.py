@@ -223,6 +223,16 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                 '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>',
                 '<tool_call>{"name":"get_weather","arguments":{"city":"Pa',
             ),
+            (
+                "mistral",
+                "[TOOL_CALLS]get_weather[ARGS]{}",
+                '[TOOL_CALLS]get_weather[ARGS]{"city":"Pa',
+            ),
+            (
+                "harmony",
+                "<|channel|>commentary to=functions.get_weather<|message|>{}<|call|>",
+                '<|channel|>commentary to=functions.get_weather<|message|>{"city":"Pa',
+            ),
         ]:
             for finish, eos in [("length", "max_new_tokens"), ("stop", "stop_token")]:
                 with self.subTest(fmt=fmt, finish=finish):
@@ -231,6 +241,7 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                         finish,
                         eos,
                         tool_format=fmt,
+                        harmony=fmt == "harmony",
                     )
                     _, result = await run_collector(mc, make_request(), streaming=False)
                     if finish == "stop":
@@ -259,6 +270,118 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(
                                 (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
                             )
+
+    async def test_incomplete_native_syntax_never_commits_a_recovered_call(self):
+        for fmt, text in [
+            (
+                "muse_glimmer",
+                "<|start|>assistant to=tool.x<|message|><atem:function_calls>"
+                '<atem:invoke name="x"><atem:parameter name="city">Par',
+            ),
+            (
+                "deepseek_v4",
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="first"></｜DSML｜invoke>'
+                '<｜DSML｜invoke name="unfinished"></｜DSML｜tool_calls>',
+            ),
+            ("hermes", '<tool_call>{"name":"x","arguments":{}} broken {</tool_call>'),
+            (
+                "kimi",
+                "<|tool_calls_section_begin|><|tool_call_begin|>functions.x:0"
+                '<|tool_call_argument_begin|>{"x":<|tool_call_end|><|tool_calls_section_end|>',
+            ),
+        ]:
+            for stream in (False, True):
+                with self.subTest(fmt=fmt, stream=stream):
+                    mc = make_mc(
+                        pieces(text),
+                        eos_reason="stop_token",
+                        tool_format=fmt,
+                        muse_glimmer=fmt == "muse_glimmer",
+                        stop_str="<|eot|>" if fmt == "muse_glimmer" else None,
+                    )
+                    frames, result = await run_collector(mc, make_request(), streaming=stream)
+                    self.assertIsInstance(frames[-1] if stream else result, IncompleteToolCallError)
+
+    async def test_glimmer_second_tool_header_requires_a_body(self):
+        first = (
+            "<|start|>assistant to=tool.get_weather<|message|>"
+            '<atem:invoke name="get_weather"></atem:invoke><|eom|>'
+        )
+        for header, finish, expected in [
+            ("to=tool.lookup", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|mess", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|message|>", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup<|eot|>", "stop", "incomplete_tool_call"),
+            ("to=tool.lookup", "length", "length"),
+            ("to=user<|message|>Done.", "stop", "tool_calls"),
+        ]:
+            for stream in (False, True):
+                with self.subTest(header=header, finish=finish, stream=stream):
+                    mc = make_mc(
+                        pieces(first + "<|start|>assistant " + header, 1),
+                        muse_glimmer=True,
+                        finish_reason=finish,
+                        stop_str="<|eot|>" if finish == "stop" else None,
+                        eos_reason="stop_token" if finish == "stop" else "max_new_tokens",
+                    )
+                    frames, result = await run_collector(mc, make_request(), stream)
+                    terminal = frames[-1] if stream else result
+                    if expected == "incomplete_tool_call":
+                        self.assertIsInstance(terminal, IncompleteToolCallError)
+                        self.assertEqual(terminal.eos_reason, "stop_token")
+                    else:
+                        self.assertEqual(terminal["finish_reason"], expected)
+                        calls = terminal["delta_tool_calls" if stream else "tool_calls"] or []
+                        names = [call["function"]["name"] for call in calls]
+                        self.assertEqual(names, ["get_weather"] if expected == "tool_calls" else [])
+
+    async def test_native_call_controls(self):
+        for fmt, text, stop in [
+            ("hermes", '<tool_call>{"name":"f","arguments":{"x":1}}</tool_call>', None),
+            (
+                "muse_glimmer",
+                "<|start|>assistant to=f<|message|><atem:function_calls>"
+                '<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter>'
+                "</atem:invoke></atem:function_calls>",
+                "<|eot|>",
+            ),
+            (
+                "deepseek_v4",
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="f">'
+                '<｜DSML｜parameter name="x" string="false">1</｜DSML｜parameter>'
+                "</｜DSML｜invoke></｜DSML｜tool_calls>",
+                None,
+            ),
+        ]:
+            with self.subTest(fmt=fmt):
+                mc = make_mc(
+                    pieces(text), tool_format=fmt, muse_glimmer=fmt == "muse_glimmer", stop_str=stop
+                )
+                _, result = await run_collector(mc, make_request(), streaming=False)
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                (call,) = result["tool_calls"]
+                self.assertEqual(
+                    (call["function"]["name"], json.loads(call["function"]["arguments"])),
+                    ("f", {"x": 1}),
+                )
+
+    async def test_mistral_marker_in_argument(self):
+        args = {"city": "[TOOL_CALLS]"}
+        for fmt, text in [
+            (
+                "mistral_old",
+                "[TOOL_CALLS]" + json.dumps([{"name": "get_weather", "arguments": args}]),
+            ),
+            ("mistral", "[TOOL_CALLS]get_weather[ARGS]" + json.dumps(args)),
+        ]:
+            for stream in (False, True):
+                with self.subTest(fmt=fmt, stream=stream):
+                    mc = make_mc(pieces(text), tool_format=fmt)
+                    frames, result = await run_collector(mc, make_request(), streaming=stream)
+                    choice = frames[-1] if stream else result
+                    self.assertEqual(choice["finish_reason"], "tool_calls")
+                    (call,) = choice["delta_tool_calls" if stream else "tool_calls"]
+                    self.assertEqual(json.loads(call["function"]["arguments"]), args)
 
     async def test_model_setting_applies_only_when_request_allows_tools(self):
         for enabled, request, expected in [
@@ -403,6 +526,70 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                         else:
                             self.assertEqual(choice["tool_calls"], [])
                             self.assertEqual(choice["content"], prose)
+
+    async def test_kimi_keeps_reasoning_delimiters_in_tool_arguments(self):
+        args = {"city": "<think>Paris</think>"}
+        text = (
+            "<|tool_calls_section_begin|>"
+            "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>"
+            + json.dumps(args)
+            + "<|tool_call_end|><|tool_calls_section_end|>"
+        )
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                mc = make_mc(
+                    pieces(text, 1),
+                    tool_format="kimi",
+                    reasoning_start_token="<think>",
+                    reasoning_end_token="</think>",
+                )
+                frames, result = await run_collector(mc, make_request(), streaming)
+                choice = frames[-1] if streaming else result
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                self.assertEqual(json.loads(call["function"]["arguments"]), args)
+
+    async def test_harmony_validates_inline_and_consumed_tool_terminators(self):
+        frame = "<|channel|>commentary to=functions.get_weather<|message|>{}"
+        for terminator in ("<|call|>", "<|return|>", "<|end|>"):
+            for consumed in (False, True):
+                for streaming in (False, True):
+                    with self.subTest(
+                        terminator=terminator, consumed=consumed, streaming=streaming
+                    ):
+                        text = frame + ("" if consumed else terminator)
+                        mc = make_mc(
+                            pieces(text, 1),
+                            harmony=True,
+                            eos_reason="stop_token",
+                            stop_str=terminator if consumed else None,
+                        )
+                        frames, result = await run_collector(mc, make_request(), streaming)
+                        choice = frames[-1] if streaming else result
+                        if terminator == "<|call|>":
+                            self.assertEqual(choice["finish_reason"], "tool_calls")
+                            (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                            self.assertEqual(call["function"]["name"], "get_weather")
+                        else:
+                            self.assertIsInstance(choice, IncompleteToolCallError)
+                            self.assertEqual(choice.eos_reason, "stop_token")
+
+    async def test_harmony_extra_message_opener_remains_in_tool_payload(self):
+        header = "<|channel|>commentary to=functions.get_weather<|message|>"
+        for body in ('{"city":"<|message|>"}', "{}<|message|>"):
+            for streaming in (False, True):
+                with self.subTest(body=body, streaming=streaming):
+                    mc = make_mc(pieces(header + body + "<|call|>", 1), harmony=True)
+                    frames, result = await run_collector(mc, make_request(), streaming)
+                    choice = frames[-1] if streaming else result
+                    if body.endswith("<|message|>"):
+                        self.assertIsInstance(choice, IncompleteToolCallError)
+                    else:
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                        self.assertEqual(
+                            json.loads(call["function"]["arguments"]), json.loads(body)
+                        )
 
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")

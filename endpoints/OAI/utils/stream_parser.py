@@ -175,14 +175,6 @@ class TagStreamParser:
     def _handle_tag(self, tag: str, events: list) -> bool:
         """Route a marker, reporting whether it changed the parser state."""
 
-        if self._consume_tool_frame is None and tag in (self.tool_start, self.tool_end):
-            if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
-                events.append((REASONING, tag))
-            else:
-                self.in_tool = tag == self.tool_start
-                events.append((TOOL, tag))
-            return True
-
         if self.in_tool:
             self._route(tag, events)
             if tag == self.tool_end:
@@ -231,10 +223,10 @@ class ChannelStreamParser:
     appended to emitted tool messages (_TOOL_END) and the mapping from header
     and opener to channel (_resolve_channel).
 
-    Tool messages are emitted on the tool channel as
-    `{header}{opener}{body}{_TOOL_END}`, to be parsed with the matching tool
-    call format. The token that ends the last message is usually a stop token
-    and never arrives in the text; finish() closes an open tool message.
+    Tool messages retain their header, opener and terminator for validation by
+    the tool format. Valid terminators are normalized to _TOOL_END. The token
+    that ends the last message is usually a stop token and never arrives in
+    the text; finish() closes an open tool message.
     """
 
     _HEADER = "header"
@@ -246,9 +238,16 @@ class ChannelStreamParser:
     CONTENT_OPENER = "<|message|>"
     _TOOL_END: str
 
-    def _resolve_channel(self, header: str, opener: str) -> str:
-        """Map a message header and the token that ended it to a channel."""
+    def _resolve_channel(self, header: str, opener: Optional[str]) -> str:
+        """Identify the channel from the header and its opener, if one arrived."""
         raise NotImplementedError
+
+    @property
+    def tool_message_end(self) -> str:
+        return self._TOOL_END
+
+    def accepts_tool_stop(self, token: Optional[str]) -> bool:
+        return token == self._TOOL_END
 
     @property
     def structural_tokens(self) -> List[str]:
@@ -264,6 +263,7 @@ class ChannelStreamParser:
     def __init__(self, initial_channel: Optional[str] = None):
         self._state = self._HEADER if initial_channel is None else self._BODY
         self._header = ""
+        self.incomplete_tool_header = False
         self._channel = initial_channel
         self._pending = ""
 
@@ -322,10 +322,8 @@ class ChannelStreamParser:
         events = []
         self._route(self._pending, events)
         self._pending = ""
-        if self.in_tool:
-            events.append((TOOL, self._TOOL_END))
-            self._state = self._HEADER
-            self._header = ""
+        if self._state == self._HEADER or self.in_tool:
+            self._end_message(self._TOOL_END, events)
         return _merge_events(events)
 
     def _partial_token_len(self) -> int:
@@ -351,12 +349,22 @@ class ChannelStreamParser:
                 if self._channel == TOOL:
                     events.append((TOOL, self._header + token))
                 self._state = self._BODY
+            elif self.in_tool:
+                self._route(token, events)
             return
 
-        # Every other structural token begins a new message header. A stray
-        # <|start|> or end token inside a header discards it.
-        if self._state == self._BODY and self._channel == TOOL:
-            events.append((TOOL, self._TOOL_END))
+        self._end_message(token, events)
+
+    def _end_message(self, token: str, events: list):
+        if self.in_tool:
+            events.append((TOOL, self._TOOL_END if self.accepts_tool_stop(token) else token))
+        elif (
+            self._state == self._HEADER
+            and self._header
+            and self._resolve_channel(self._header, None) == TOOL
+        ):
+            # A recipient can identify a tool call before the body opener arrives.
+            self.incomplete_tool_header = True
         self._state = self._HEADER
         self._header = ""
 
@@ -382,7 +390,7 @@ class HarmonyStreamParser(ChannelStreamParser):
     _TOKENS = ["<|start|>", "<|message|>", "<|end|>", "<|return|>", "<|call|>"]
     _TOOL_END = "<|call|>"
 
-    def _resolve_channel(self, header: str, opener: str) -> str:
+    def _resolve_channel(self, header: str, opener: Optional[str]) -> str:
         channel = re.search(r"<\|channel\|>\s*(\w+)", header)
         channel = channel.group(1) if channel else None
         recipient = re.search(r"\bto=\S+", header)
@@ -419,7 +427,10 @@ class GlimmerStreamParser(ChannelStreamParser):
     _TOKENS = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
     _TOOL_END = "<|eom|>"
 
-    def _resolve_channel(self, header: str, opener: str) -> str:
+    def accepts_tool_stop(self, token: Optional[str]) -> bool:
+        return token in ("<|eom|>", "<|eot|>")
+
+    def _resolve_channel(self, header: str, opener: Optional[str]) -> str:
         recipient = re.search(r"\bto=([^\s<]+)", header)
         recipient = recipient.group(1) if recipient else None
 
@@ -470,7 +481,7 @@ class InklingStreamParser(ChannelStreamParser):
     ]
     _TOOL_END = "<|end_message|>"
 
-    def _resolve_channel(self, header: str, opener: str) -> str:
+    def _resolve_channel(self, header: str, opener: Optional[str]) -> str:
         if opener == "<|content_thinking|>":
             return REASONING
         if opener == "<|content_invoke_tool_json|>":
