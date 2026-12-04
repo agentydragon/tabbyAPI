@@ -5,7 +5,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, framed_bodies
 
 """
 LFM2 / LFM2.5 (Liquid AI) - Pythonic tool-call list
@@ -163,10 +163,16 @@ def _safe_parse_list(text: str) -> tuple:
         return None, {}
 
 
-def _call_to_toolcall(call: ast.Call, reserved_map: dict) -> ToolCall:
+def _call_to_toolcall(call: ast.Call, reserved_map: dict, *, complete=False) -> ToolCall:
     """Convert a parsed ast.Call into a ToolCall with JSON arguments."""
     # Function name — plain names and dotted paths (os.path.join) both work.
     name = ast.unparse(call.func)
+    if complete and (
+        not re.fullmatch(r"[\w.]+", name)
+        or call.args
+        or any(kw.arg is None for kw in call.keywords)
+    ):
+        raise ValueError("Expected a named tool call with keyword arguments")
 
     args: dict = {}
     for kw in call.keywords:
@@ -176,37 +182,48 @@ def _call_to_toolcall(call: ast.Call, reserved_map: dict) -> ToolCall:
         try:
             args[key] = ast.literal_eval(kw.value)
         except (ValueError, SyntaxError):
+            if complete:
+                raise
             # Unrenderable literal — fall back to its textual form
             args[key] = ast.unparse(kw.value)
 
     return ToolCall(function=Tool(name=name, arguments=json.dumps(args, ensure_ascii=False)))
 
 
+def _parse_block(block: str, *, complete=False) -> list[ToolCall]:
+    module, reserved_map = _safe_parse_list(block.strip())
+    if module is None or not module.body:
+        return []
+    if complete and not (len(module.body) == 1 and isinstance(module.body[0], ast.Expr)):
+        return []
+
+    node = getattr(module.body[0], "value", None)
+    # An empty list ([]) is a deliberate no-op, not a tool call.
+    if not (
+        isinstance(node, ast.List) and node.elts and all(isinstance(e, ast.Call) for e in node.elts)
+    ):
+        return []
+    return [_call_to_toolcall(e, reserved_map, complete=complete) for e in node.elts]
+
+
 def parse_toolcalls(text: str) -> list[ToolCall]:
     results = []
 
     for block in _extract_tool_texts(text):
-        module, reserved_map = _safe_parse_list(block)
-        if module is None:
-            continue
-
-        # Empty or whitespace-only text parses to an empty module
-        if not module.body:
-            continue
-
-        node = getattr(module.body[0], "value", None)
-        # An empty list ([]) is a deliberate no-op, not a tool call.
-        if not (
-            isinstance(node, ast.List)
-            and node.elts
-            and all(isinstance(e, ast.Call) for e in node.elts)
-        ):
-            continue
-
-        results.extend(_call_to_toolcall(e, reserved_map) for e in node.elts)
+        results.extend(_parse_block(block))
 
     xlogger.debug(
         f"lfm2: Parsed {len(results)} tool calls",
         {"raw_text": text, "results": results},
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    results = []
+    for body in framed_bodies(text, TOOLCALL_START, TOOLCALL_END):
+        calls = _parse_block(body, complete=True)
+        if not calls:
+            return []
+        results.extend(calls)
     return results

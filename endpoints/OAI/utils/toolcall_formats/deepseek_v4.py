@@ -2,7 +2,11 @@ import re
 import json
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    complete_matches,
+    framed_bodies,
+)
 
 """
 DeepSeek-V4 - DSML invoke blocks with explicitly typed parameters
@@ -42,29 +46,36 @@ DETECT = FormatSignature(
     reasoning_tags=("<think>", "</think>"),
 )
 
-_INVOKE = re.compile(r'<｜DSML｜ ?invoke name="(.*?)">(.*?)</｜DSML｜ ?invoke>', re.DOTALL)
+_INVOKE = re.compile(r'<｜DSML｜ ?invoke name="([^"]*)">(.*?)</｜DSML｜ ?invoke>', re.DOTALL)
 _PARAM = re.compile(
-    r'<｜DSML｜ ?parameter name="(.*?)" string="(true|false)">(.*?)</｜DSML｜ ?parameter>',
+    r'<｜DSML｜ ?parameter name="([^"]*)" string="(true|false)">(.*?)</｜DSML｜ ?parameter>',
     re.DOTALL,
 )
 
 
-def parse_toolcalls(text: str, log_name: str = "deepseek_v4") -> list[ToolCall]:
+def parse_toolcalls(text: str, log_name: str = "deepseek_v4", *, complete=False) -> list[ToolCall]:
     results = []
-    for im in _INVOKE.finditer(text):
+    matches = complete_matches if complete else re.Pattern.finditer
+    for im in matches(_INVOKE, text):
         func_name = im.group(1).strip()
         if not func_name:
+            if complete:
+                return []
             continue
 
         args = {}
-        for pm in _PARAM.finditer(im.group(2)):
+        for pm in matches(_PARAM, im.group(2)):
             param_name, is_string, value = pm.groups()
+            if complete and not param_name:
+                return []
             if is_string == "true":
                 args[param_name] = value
             else:
                 try:
                     args[param_name] = json.loads(value)
                 except (json.JSONDecodeError, ValueError):
+                    if complete:
+                        raise
                     args[param_name] = value
 
         args_json = json.dumps(args, ensure_ascii=False)
@@ -74,4 +85,18 @@ def parse_toolcalls(text: str, log_name: str = "deepseek_v4") -> list[ToolCall]:
         f"{log_name}: Parsed {len(results)} tool calls",
         {"raw_text": text, "results": results},
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    return parse_framed_invokes(text, TOOLCALL_START, TOOLCALL_END)
+
+
+def parse_framed_invokes(text, start, end):
+    results = []
+    for body in framed_bodies(text, start, end):
+        calls = parse_toolcalls(body, complete=True)
+        if not calls:
+            return []
+        results.extend(calls)
     return results

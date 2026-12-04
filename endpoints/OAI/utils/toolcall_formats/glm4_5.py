@@ -3,7 +3,12 @@ import json
 from itertools import zip_longest
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, unframed_param_value
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    complete_key_value_args,
+    complete_matches,
+    unframed_param_value,
+)
 
 """
 GLM-4.5 / GLM-4.6 / GLM-4.7 family - XML with interleaved key/value pairs
@@ -41,31 +46,39 @@ _OUTER = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
 _FUNC_NAME = re.compile(r"^(.*?)(?=<arg_key>|$)", re.DOTALL)
 _ARG_KEY = re.compile(r"<arg_key>(.*?)</arg_key>", re.DOTALL)
 _ARG_VALUE = re.compile(r"<arg_value>(.*?)</arg_value>", re.DOTALL)
+_NAME = re.compile(r"\s*([^<\s]+)\s*")
+_PAIR = re.compile(r"<arg_key>([^<]*)</arg_key>\s*" + _ARG_VALUE.pattern, re.DOTALL)
 
 
 def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
-    outer_matches = list(_OUTER.finditer(text))
+    return _parse_calls(text, param_types)
 
+
+def _parse_calls(text, param_types, *, complete=False):
+    matches = complete_matches(_OUTER, text) if complete else _OUTER.finditer(text)
+    names = _NAME if complete else _FUNC_NAME
     results = []
-    for om in outer_matches:
+    for om in matches:
         inner = om.group(1)
 
         # Extract function name: everything before the first <arg_key>
-        name_match = _FUNC_NAME.match(inner)
-        if not name_match:
-            continue
-        func_name = name_match.group(1).strip()
+        name_match = names.match(inner)
+        func_name = name_match[1].strip() if name_match else ""
         if not func_name:
+            if complete:
+                return []
             continue
-
-        # Extract interleaved key/value pairs
-        keys = [m.group(1).strip() for m in _ARG_KEY.finditer(inner)]
-        values = [m.group(1) for m in _ARG_VALUE.finditer(inner)]
 
         declared = (param_types or {}).get(func_name, {})
-        args: dict[str, any] = {}
-        for key, val in zip_longest(keys, values):
-            args[key] = unframed_param_value(val, declared.get(key))
+        if complete:
+            args = complete_key_value_args(inner[name_match.end() :], _PAIR, declared)
+        else:
+            keys = [m[1].strip() for m in _ARG_KEY.finditer(inner)]
+            values = [m[1] for m in _ARG_VALUE.finditer(inner)]
+            args = {
+                key: unframed_param_value(val, declared.get(key))
+                for key, val in zip_longest(keys, values)
+            }
 
         args_json = json.dumps(args, ensure_ascii=False)
         results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
@@ -75,3 +88,7 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
         {"raw_text": text, "results": results},
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    return _parse_calls(text, param_types, complete=True)

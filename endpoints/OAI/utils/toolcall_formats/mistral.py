@@ -35,6 +35,7 @@ DETECT = FormatSignature(
 _TOOLCALL_PAIR = re.compile(
     r"\[TOOL_CALLS]\s*(\S+?)\s*\[ARGS]\s*(\{.*?)(?=\[TOOL_CALLS]|$)", re.DOTALL
 )
+_HEADER = re.compile(r"\[TOOL_CALLS]\s*([^\s\[\]]+)\s*\[ARGS]\s*")
 
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
@@ -76,4 +77,25 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         f"mistral: Parsed {len(results)} tool calls",
         {"raw_text": text, "results": results},
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    # Decode one JSON value to find the next call. A marker can occur inside a string.
+    decoder = json.JSONDecoder()
+    results = []
+    text = text.strip()
+    pos = 0
+    while pos < len(text):
+        match = _HEADER.match(text, pos)
+        if not match:
+            return []
+        args, pos = decoder.raw_decode(text, match.end())
+        if not isinstance(args, dict):
+            return []
+        results.append(
+            ToolCall(function=Tool(name=match[1], arguments=json.dumps(args, ensure_ascii=False)))
+        )
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
     return results

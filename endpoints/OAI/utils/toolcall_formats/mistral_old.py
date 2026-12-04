@@ -52,6 +52,34 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         )
         return []
 
+    results = _parse_calls(calls)
+    xlogger.debug(
+        f"mistral_old: Parsed {len(results)} tool calls",
+        {"raw_text": text, "results": results},
+    )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    results = []
+    remaining = text.strip()
+    decoder = json.JSONDecoder()
+    while remaining:
+        if not remaining.startswith(TOOLCALL_START):
+            return []
+        payload = remaining[len(TOOLCALL_START) :].lstrip()
+        calls, end = decoder.raw_decode(payload)
+        if not isinstance(calls, list) or not calls:
+            return []
+        parsed = _parse_calls(calls, complete=True)
+        if len(parsed) != len(calls):
+            return []
+        results.extend(parsed)
+        remaining = payload[end:].lstrip()
+    return results
+
+
+def _parse_calls(calls, *, complete=False):
     if not isinstance(calls, list):
         calls = [calls]
 
@@ -61,6 +89,10 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
             continue
         func_name = call.get("name")
         if not func_name:
+            continue
+        if complete and (
+            not isinstance(func_name, str) or not func_name.strip() or "arguments" not in call
+        ):
             continue
         arguments = call.get("arguments", {})
         if isinstance(arguments, str):
@@ -75,8 +107,4 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         else:
             results.append(ToolCall(function=func))
 
-    xlogger.debug(
-        f"mistral_old: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results},
-    )
     return results

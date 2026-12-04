@@ -2,7 +2,11 @@ import re
 import json
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, unframed_param_value
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    complete_matches,
+    unframed_param_value,
+)
 
 """
 MiniMax M2 family (M2, M2.1, M2.5) - structured XML syntax
@@ -40,25 +44,39 @@ _PARAM = re.compile(r'<parameter\s+name="([^"]+)"[^>]*>(.*?)</parameter>', re.DO
 
 
 def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
-    outer_matches = list(_OUTER.finditer(text))
+    return _parse_calls(text, param_types)
 
+
+def _parse_calls(text, param_types, *, complete=False):
+    matches = complete_matches if complete else re.Pattern.finditer
     results = []
-    for om in outer_matches:
+    for om in matches(_OUTER, text):
         inner = om.group(1)
-        for im in _INVOKE.finditer(inner):
+        count = len(results)
+        for im in matches(_INVOKE, inner):
             func_name = im.group(1)
+            if complete and not func_name.strip():
+                return []
             func_body = im.group(2)
             declared = (param_types or {}).get(func_name, {})
             args: dict[str, any] = {}
-            for pm in _PARAM.finditer(func_body):
+            for pm in matches(_PARAM, func_body):
                 key = pm.group(1).strip()
+                if complete and not key:
+                    return []
                 args[key] = unframed_param_value(pm.group(2), declared.get(key))
 
             args_json = json.dumps(args, ensure_ascii=False)
             results.append(ToolCall(function=Tool(name=func_name, arguments=args_json)))
+        if complete and len(results) == count:
+            return []
 
     xlogger.debug(
         f"minimax_m2: Parsed {len(results)} tool calls",
         {"raw_text": text, "results": results},
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    return _parse_calls(text, param_types, complete=True)

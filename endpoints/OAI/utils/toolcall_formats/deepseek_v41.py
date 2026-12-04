@@ -41,3 +41,7 @@ DETECT = FormatSignature(
 
 def parse_toolcalls(text: str) -> list[ToolCall]:
     return deepseek_v4.parse_toolcalls(text, log_name="deepseek_v41")
+
+
+def parse_complete_toolcalls(text, param_types):
+    return deepseek_v4.parse_framed_invokes(text, TOOLCALL_START, TOOLCALL_END)

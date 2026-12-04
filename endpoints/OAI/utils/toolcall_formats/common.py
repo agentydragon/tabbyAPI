@@ -38,6 +38,24 @@ def excluding(*markers):
     return f"{any_text} & ~({any_text} ({choices}) {any_text})"
 
 
+def complete_matches(pattern: re.Pattern, text: str):
+    """Yield adjacent matches separated only by whitespace. Reject any unconsumed text."""
+    pos = 0
+    for match in pattern.finditer(text):
+        if text[pos : match.start()].strip():
+            raise ValueError("Unexpected text before a complete tool-call element")
+        yield match
+        pos = match.end()
+    if text[pos:].strip():
+        raise ValueError("Incomplete tool-call element")
+
+
+def framed_bodies(text: str, start: str, end: str):
+    pattern = re.compile(re.escape(start) + "(.*?)" + re.escape(end), re.DOTALL)
+    for frame in complete_matches(pattern, text):
+        yield frame[1]
+
+
 # Markdown code fence patterns
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*", re.MULTILINE)
 CODE_FENCE_END_RE = re.compile(r"\s*```\s*$", re.MULTILINE)
@@ -128,3 +146,13 @@ def unframed_param_value(raw: Optional[str], declared: Optional[str] = None) -> 
     if declared == "string" and raw is not None:
         return raw
     return coerce_param_value(raw, declared)
+
+
+def complete_key_value_args(body: str, pair: re.Pattern, declared: dict) -> dict:
+    args = {}
+    for match in complete_matches(pair, body):
+        key = match[1].strip()
+        if not key:
+            raise ValueError("Empty tool argument name")
+        args[key] = unframed_param_value(match[2], declared.get(key))
+    return args
