@@ -19,7 +19,6 @@ from common.errors import IncompleteToolCallError
 
 from endpoints.OAI.types.chat_completion import ChatCompletionMessage, ChatCompletionRequest
 from endpoints.OAI.utils import chat_completion as cc
-from endpoints.OAI.utils.toolcall_formats import qwen3_coder
 from endpoints.OAI.utils.tools import get_toolcall_tags
 
 LT, GT = chr(60), chr(62)
@@ -42,7 +41,7 @@ def tool_text():
 
 
 def expected_args():
-    return qwen3_coder.parse_toolcalls(tool_text())[0].function.arguments
+    return json.dumps({"city": CITY})
 
 
 def pieces(text, n=5):
@@ -152,9 +151,6 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["delta_tool_calls"], "")
 
     async def test_report_invalid_frame_when_streamer_emits_nothing(self):
-        # tool-channel text without any function block: full_tool is
-        # non-empty but the streamer produces no fragments, so the
-        # authoritative end-of-stream parse still runs
         chunks = pieces(RS + RE) + pieces(TC_S + "just noise" + TC_E)
         mc = make_mc(chunks)
 
@@ -162,6 +158,31 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsInstance(frames[-1], IncompleteToolCallError)
         self.assertEqual(frames[-1].content()["error"]["code"], "incomplete_tool_call")
+
+    async def test_qwen_alias_parses_once_in_both_modes(self):
+        text = tool_text() + tool_text().replace(CITY, "Tokyo")
+        for chunk_size in (1, 5, len(text)):
+            with self.subTest(chunk_size=chunk_size):
+                chunks = pieces(text, chunk_size)
+                with patch.object(cc, "parse_complete_tool_calls", side_effect=AssertionError):
+                    frames, _ = await run_collector(
+                        make_mc(chunks, tool_format="qwen3_5"), make_request()
+                    )
+                    _, result = await run_collector(
+                        make_mc(chunks, tool_format="qwen3_5"), make_request(), streaming=False
+                    )
+                arguments = ["", ""]
+                for frame in frames:
+                    for delta in frame.get("delta_tool_calls") or []:
+                        arguments[delta["index"]] += delta["function"]["arguments"]
+                self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                self.assertEqual(
+                    arguments, [call["function"]["arguments"] for call in result["tool_calls"]]
+                )
+                self.assertEqual(
+                    [json.loads(arg) for arg in arguments], [{"city": CITY}, {"city": "Tokyo"}]
+                )
 
     async def test_valid_first_call_cannot_hide_truncated_second(self):
         for fmt, first, partial in [
