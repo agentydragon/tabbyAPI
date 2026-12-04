@@ -147,7 +147,7 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
     return parse_complete_toolcalls(text, param_types)
 
 
-def call_grammar(functions):
+def tool_call_body_rules(functions):
     def tag_name(name):
         if not re.fullmatch(r"[^<>\s=]+", name):
             raise GrammarParseError(f"Cannot represent {name!r} as a Qwen tool tag.")

@@ -9,8 +9,8 @@ from endpoints.OAI.utils.toolcall_formats.common import excluding
 
 def tool_call_grammar(request, tool_format, single_id):
     parser = formats.ALL_TOOLCALL_FORMATS.get(tool_format)
-    body = getattr(parser, "call_grammar", None)
-    if not body:
+    body_rules = getattr(parser, "tool_call_body_rules", None)
+    if not body_rules:
         raise GrammarParseError(f"Constrained calls are unsupported for {tool_format!r}.")
     functions = [tool.function for tool in request.tools or []]
     choice = request.tool_choice
@@ -47,4 +47,4 @@ def tool_call_grammar(request, tool_format, single_id):
         )
     else:
         rules.append(f"header: {marker(opening)}")
-    return "\n".join(rules + body(functions)) + "\n"
+    return "\n".join(rules + body_rules(functions)) + "\n"
