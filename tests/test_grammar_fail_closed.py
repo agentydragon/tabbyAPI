@@ -221,7 +221,7 @@ async def test_tool_grammar_filters_and_token_healing(start_in_reasoning, native
     container.encode_prompt = lambda *a, **k: torch.tensor([[1, 2]], dtype=torch.long)
 
     params = ChatCompletionRequest(
-        messages=[], reasoning_override={"temperature": 0.5}, token_healing=True
+        messages=[], stop=["HALT"], reasoning_override={"temperature": 0.5}, token_healing=True
     )
     lark = 'start: "hello"\n' if native_grammar else None
     lmfilter = object()
@@ -245,6 +245,8 @@ async def test_tool_grammar_filters_and_token_healing(start_in_reasoning, native
         async for _ in stream:
             assert container.set_generation_phase("request", not start_in_reasoning)
             assert container.set_generation_phase("request", start_in_reasoning)
+    assert params.stop == ["HALT"]
+    assert set(create_job.call_args.kwargs["stop_conditions"]) == {"HALT", 7}
     assert create_job.call_args.kwargs["filters"] == ([lmfilter] if native_grammar else [])
     assert create_job.call_args.kwargs["token_healing"] is not native_grammar
     if native_grammar:

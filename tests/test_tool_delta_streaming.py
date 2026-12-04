@@ -48,7 +48,9 @@ def pieces(text, n=5):
     return [text[i : i + n] for i in range(0, len(text), n)]
 
 
-def make_mc(chunks, finish_reason="stop", eos_reason="eot", stop_str=None, **overrides):
+def make_mc(
+    chunks, finish_reason="stop", eos_reason="eot", stop_str=None, stop_token_id=None, **overrides
+):
     mc = SimpleNamespace(
         harmony=False,
         muse_glimmer=False,
@@ -72,6 +74,7 @@ def make_mc(chunks, finish_reason="stop", eos_reason="eot", stop_str=None, **ove
             "finish_reason": finish_reason,
             "eos_reason": eos_reason,
             "stop_str": stop_str,
+            "stop_token_id": stop_token_id,
         }
 
     mc.stream_generate = stream_generate
@@ -234,32 +237,42 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                 '<|channel|>commentary to=functions.get_weather<|message|>{"city":"Pa',
             ),
         ]:
-            for finish, eos in [("length", "max_new_tokens"), ("stop", "stop_token")]:
-                with self.subTest(fmt=fmt, finish=finish):
+            for finish, eos, stop_str, token_id, expected in [
+                ("length", "max_new_tokens", None, None, "length"),
+                ("stop", "stop_token", "<|im_end|>", 7, "incomplete_tool_call"),
+                ("stop", "stop_string", "HALT", None, "stop"),
+                ("stop", "stop_token", "<pause>", 42, "stop"),
+            ]:
+                with self.subTest(fmt=fmt, eos=eos, stop=stop_str):
                     mc = make_mc(
                         pieces(first + partial),
                         finish,
                         eos,
+                        stop_str,
+                        token_id,
                         tool_format=fmt,
                         harmony=fmt == "harmony",
                     )
-                    _, result = await run_collector(mc, make_request(), streaming=False)
-                    if finish == "stop":
+                    params = make_request(stop=["HALT", 42])
+                    _, result = await run_collector(mc, params, streaming=False)
+                    if expected == "incomplete_tool_call":
                         self.assertIsInstance(result, IncompleteToolCallError)
                     else:
                         self.assertEqual(
-                            (result["finish_reason"], result["tool_calls"]), ("length", [])
+                            (result["finish_reason"], result["tool_calls"]), (expected, [])
                         )
                     for usage in [True, False]:
                         request = SimpleNamespace(state=SimpleNamespace(id="request"))
-                        params = make_request(stream=True, stream_options={"include_usage": usage})
+                        params = make_request(
+                            stop=["HALT", 42], stream=True, stream_options={"include_usage": usage}
+                        )
                         with patch.object(cc, "model") as model:
                             model.container = mc
                             stream = cc.stream_generate_chat_completion(
                                 "PROMPT", None, params, request, Path("model"), AsyncMock()
                             )
                             frames = [f async for f in stream]
-                        if finish == "stop":
+                        if expected == "incomplete_tool_call":
                             error = json.loads(frames[-1])["error"]
                             self.assertEqual(
                                 (error["code"], error["eos_reason"]), ("incomplete_tool_call", eos)
@@ -268,7 +281,7 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(frames[-1], "[DONE]")
                             choice = json.loads(frames[-2])["choices"][0]
                             self.assertEqual(
-                                (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
+                                (choice["finish_reason"], choice["eos_reason"]), (expected, eos)
                             )
 
     async def test_incomplete_native_syntax_never_commits_a_recovered_call(self):
@@ -590,6 +603,50 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(
                             json.loads(call["function"]["arguments"]), json.loads(body)
                         )
+
+    async def test_caller_stop_at_a_tool_boundary(self):
+        hermes_body = '<tool_call>{"name":"get_weather","arguments":{}}'
+        for fmt, text, stop, expected in [
+            ("qwen3_coder", tool_text().removesuffix(TC_E), TC_E, "tool_calls"),
+            ("hermes", hermes_body, TC_E, "tool_calls"),
+            ("hermes", hermes_body + TC_E, "HALT", "tool_calls"),
+            ("hermes", '<tool_call>{"name":"get_weather","arguments":{"x":"', TC_E, "stop"),
+            ("hermes", "<tool_call>{bad json}", TC_E, "incomplete_tool_call"),
+            ("hermes", hermes_body.replace("get_weather", "other"), TC_E, "incomplete_tool_call"),
+            (
+                "harmony",
+                "<|channel|>commentary to=functions.get_weather<|message|>{}",
+                "<|call|>",
+                "tool_calls",
+            ),
+            ("muse_glimmer", "<|start|>assistant to=tool.get_weather", "HALT", "stop"),
+            ("mistral", "[TOOL_CALLS]get_weather[ARGS]{}", "HALT", "tool_calls"),
+            ("qwen3_coder", "", "HALT", "stop"),
+        ]:
+            for stream in (True, False):
+                with self.subTest(fmt=fmt, text=text, stop=stop, stream=stream):
+                    mc = make_mc(
+                        pieces(text),
+                        eos_reason="stop_string",
+                        stop_str=stop,
+                        tool_format=fmt,
+                        harmony=fmt == "harmony",
+                        muse_glimmer=fmt == "muse_glimmer",
+                    )
+                    params = make_request(
+                        stop=stop, tool_choice={"function": {"name": "get_weather"}}
+                    )
+                    frames, result = await run_collector(mc, params, stream)
+                    terminal = frames[-1] if stream else result
+                    if expected == "incomplete_tool_call":
+                        self.assertIsInstance(terminal, IncompleteToolCallError)
+                    else:
+                        self.assertEqual(terminal["finish_reason"], expected)
+                        if not stream:
+                            self.assertEqual(
+                                [c["function"]["name"] for c in result["tool_calls"]],
+                                ["get_weather"] if expected == "tool_calls" else [],
+                            )
 
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")

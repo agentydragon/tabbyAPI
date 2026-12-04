@@ -956,24 +956,20 @@ async def _chat_stream_collector(
             finish_reason = generation.get("finish_reason")
 
             events = parser.feed(text) if text else []
+            incomplete_frame = False
             if finish_reason:
                 # Stop tokens are consumed by the backend and omitted from text.
                 if finish_reason == "stop" and parser.in_tool:
                     stop = generation.get("stop_str")
                     if isinstance(parser, ChannelStreamParser):
-                        if not parser.accepts_tool_stop(stop):
-                            raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                        incomplete_frame = not parser.accepts_tool_stop(stop)
                     elif parser.tool_end:
-                        if stop != parser.tool_end:
-                            raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
-                        events += parser.feed(parser.tool_end)
+                        if stop == parser.tool_end:
+                            events += parser.feed(stop)
+                        incomplete_frame = parser.in_tool
                 events += parser.finish()
-                if (
-                    finish_reason == "stop"
-                    and isinstance(parser, ChannelStreamParser)
-                    and parser.incomplete_tool_header
-                ):
-                    raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                if isinstance(parser, ChannelStreamParser):
+                    incomplete_frame |= parser.incomplete_tool_header
 
             delta_reasoning = ""
             delta_content = ""
@@ -1023,8 +1019,10 @@ async def _chat_stream_collector(
             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
                 collected_logprobs += generation["logprobs_content"]
 
-            if finish_reason == "stop" and (saw_tool or requires_call):
-                if tool_parser is not None:
+            if finish_reason == "stop" and (saw_tool or requires_call or incomplete_frame):
+                if incomplete_frame:
+                    calls = []
+                elif tool_parser is not None:
                     calls = tool_parser.finish()
                 else:
                     calls = parse_complete_tool_calls(
@@ -1036,19 +1034,30 @@ async def _chat_stream_collector(
                         else None,
                     )
                 if not calls:
-                    raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                    stops = params.stop or []
+                    requested_stop = (
+                        generation.get("stop_str") in stops
+                        or generation.get("stop_token_id") in stops
+                    ) and params.param_source("stop") == "req"
+                    # Unframed formats can still be in_tool after a complete call.
+                    # Let their parser validate the batch before treating it as cut short.
+                    if not (
+                        requested_stop and (incomplete_frame or parser.in_tool or not saw_tool)
+                    ):
+                        raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
                 if isinstance(choice, NamedToolChoice) and any(
                     call.function.name != choice.function.name for call in calls
                 ):
                     raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
-                for index, call in enumerate(calls):
-                    call.index = index
-                finished_calls = [call.model_dump(mode="json") for call in calls]
-                names = ", ".join(call.function.name for call in calls)
-                xlogger.info(
-                    f"{label}: {len(calls)} complete tool call(s) ({tool_format}): {names}"
-                )
-                generation["finish_reason"] = "tool_calls"
+                if calls:
+                    for index, call in enumerate(calls):
+                        call.index = index
+                    finished_calls = [call.model_dump(mode="json") for call in calls]
+                    names = ", ".join(call.function.name for call in calls)
+                    xlogger.info(
+                        f"{label}: {len(calls)} complete tool call(s) ({tool_format}): {names}"
+                    )
+                    generation["finish_reason"] = "tool_calls"
 
             # Add the output and emit
             if streaming_mode:
