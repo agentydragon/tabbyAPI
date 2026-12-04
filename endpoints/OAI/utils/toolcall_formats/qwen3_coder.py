@@ -45,7 +45,7 @@ def strip_parameter_delimiters(value: str) -> str:
     return value.removeprefix("\n").removesuffix("\n")
 
 
-def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
+def parse_toolcalls(text: str, param_types=None, *, complete=False) -> list[ToolCall]:
     # If there are outer <tool_call> wrappers, unwrap them; otherwise use the whole text
     segments: list[tuple[str, str]] = []  # (raw, inner)
     outer_matches = list(_OUTER.finditer(text))
@@ -60,9 +60,13 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
 
     results = []
     for _, inner in segments:
+        if complete and _FUNC.sub("", inner).strip():
+            return []
         for fm in _FUNC.finditer(inner):
             func_name = fm.group(1)
             func_body = fm.group(2)
+            if complete and _PARAM.sub("", func_body).strip():
+                return []
             declared = (param_types or {}).get(func_name, {})
             args: dict[str, any] = {}
             for pm in _PARAM.finditer(func_body):
@@ -82,3 +86,7 @@ def parse_toolcalls(text: str, param_types=None) -> list[ToolCall]:
         {"raw_text": text, "results": results, "is_wrapped": is_wrapped},
     )
     return results
+
+
+def parse_complete_frame(text, param_types):
+    return parse_toolcalls(text, param_types, complete=True)

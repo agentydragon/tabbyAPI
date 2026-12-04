@@ -12,6 +12,7 @@ from common.errors import (
     ContextLengthExceededError,
     ContextLengthHTTPException,
     GrammarParseError,
+    IncompleteToolCallError,
     LoopDetectedError,
     LoopDetectedHTTPException,
 )
@@ -51,7 +52,7 @@ from endpoints.OAI.utils.stream_parser import (
 )
 from endpoints.OAI.utils.tools import (
     get_toolcall_tags,
-    parse_toolcalls,
+    parse_complete_tool_calls,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
 from endpoints.OAI.utils.toolcall_stream import make_delta_streamer
@@ -291,6 +292,7 @@ def _compose_serialize_stream_usage_chunk(
     last_finish_reason: str,
     model_name: Optional[str] = None,
     timings: Optional[Timings] = None,
+    eos_reason: Optional[str] = None,
 ) -> tuple[str, dict]:
     """
     Compose a usage chunk to send at the end of a strema
@@ -303,6 +305,8 @@ def _compose_serialize_stream_usage_chunk(
         "delta": delta,
         "finish_reason": last_finish_reason,
     }
+    if eos_reason:
+        choice["eos_reason"] = eos_reason
     choices = [choice]
     data = {
         "id": f"chatcmpl-{request_id}",
@@ -739,34 +743,6 @@ async def apply_chat_template(data: ChatCompletionRequest):
         raise HTTPException(400, error_message) from exc
 
 
-def _parse_tool_calls(
-    text: str,
-    tool_format: str,
-    label: str,
-    param_types: Optional[dict] = None,
-) -> list:
-    """
-    Parse collected tool calls and convert to OAI format.
-
-    Insert tool indices as well. (These are not choice indices; OAI enumerates the tool
-    calls within each individual choice, and the delta streamer numbers them the same way.)
-    param_types carries the parameter types declared by the request's tools.
-    """
-
-    parsed = parse_toolcalls(text, tool_format, param_types)
-    for tc_idx, p in enumerate(parsed):
-        p.index = tc_idx
-    dumped = [p.model_dump(mode="json") for p in parsed]
-
-    if len(parsed):
-        num = len(parsed)
-        xlogger.info(
-            f"{label}: parsed {num} tool call{'' if num == 1 else 's'} ({tool_format})",
-            {"tool_format": tool_format, "parsed": parsed, "dumped": dumped},
-        )
-    return dumped
-
-
 def _resolve_reasoning_budget(data: ChatCompletionRequest, mc) -> tuple[Optional[int], str]:
     """
     Resolve the reasoning token budget and forced message from the request and
@@ -842,6 +818,7 @@ async def _chat_stream_collector(
     full_reasoning = ""
     full_content = ""
     full_tool = ""
+    finished_calls = []
 
     # A continued message is left open by the prompt, its header already passed
     initial_channel = None
@@ -955,6 +932,14 @@ async def _chat_stream_collector(
 
             events = parser.feed(text) if text else []
             if finish_reason:
+                # The backend omits the token/string that stopped generation.
+                if (
+                    isinstance(parser, TagStreamParser)
+                    and parser.in_tool
+                    and parser.tool_end
+                    and generation.get("stop_str") == parser.tool_end
+                ):
+                    events += parser.feed(parser.tool_end)
                 events += parser.finish()
 
             delta_reasoning = ""
@@ -1001,6 +986,28 @@ async def _chat_stream_collector(
             if "logprobs_content" in generation and not parser.saw_tag and parser.in_content:
                 collected_logprobs += generation["logprobs_content"]
 
+            if finish_reason == "stop" and full_tool:
+                calls = parse_complete_tool_calls(
+                    full_tool,
+                    tool_format,
+                    param_types,
+                    parser.tool_message_end if isinstance(parser, ChannelStreamParser) else None,
+                )
+                if not calls or (
+                    tool_streamer
+                    and tool_streamer.emitted
+                    and not tool_streamer.emitter.verify(calls, label)
+                ):
+                    raise IncompleteToolCallError(tool_format, generation.get("eos_reason"))
+                for index, call in enumerate(calls):
+                    call.index = index
+                finished_calls = [call.model_dump(mode="json") for call in calls]
+                names = ", ".join(call.function.name for call in calls)
+                xlogger.info(
+                    f"{label}: {len(calls)} complete tool call(s) ({tool_format}): {names}"
+                )
+                generation["finish_reason"] = "tool_calls"
+
             # Add the output and emit
             if streaming_mode:
                 # A chunk can span the end of the reasoning phase (merged
@@ -1025,22 +1032,8 @@ async def _chat_stream_collector(
                 generation["delta_tool_calls"] = ""
                 if tool_deltas:
                     await gen_queue.put({"index": task_idx, "delta_tool_calls": tool_deltas})
-                if finish_reason and full_tool:
-                    if tool_streamer is not None and tool_streamer.emitted:
-                        # Fragments were streamed; the client assembles the
-                        # calls itself, so only cross-check against the
-                        # authoritative parse and close the finish reason.
-                        tool_streamer.verify(full_tool, label)
-                        names = tool_streamer.names
-                        xlogger.info(
-                            f"{label}: streamed {len(names)} tool call"
-                            f"{'' if len(names) == 1 else 's'} ({tool_format}): " + ", ".join(names)
-                        )
-                    else:
-                        generation["delta_tool_calls"] = _parse_tool_calls(
-                            full_tool, tool_format, label, param_types
-                        )
-                    generation["finish_reason"] = "tool_calls"
+                if finished_calls and not (tool_streamer and tool_streamer.emitted):
+                    generation["delta_tool_calls"] = finished_calls
                 await gen_queue.put(generation)
 
             # End
@@ -1054,9 +1047,7 @@ async def _chat_stream_collector(
                 generation["logprob_response"] = ChatCompletionLogprobs(content=collected_logprobs)
             generation["reasoning_content"] = full_reasoning
             generation["content"] = full_content if has_content else None
-            generation["tool_calls"] = _parse_tool_calls(full_tool, tool_format, label, param_types)
-            if full_tool:
-                generation["finish_reason"] = "tool_calls"
+            generation["tool_calls"] = finished_calls
             return generation
 
     except Exception as e:
@@ -1164,6 +1155,7 @@ async def stream_generate_chat_completion(
                             finish_reason,
                             model_path.name,
                             timings,
+                            generation.get("eos_reason"),
                         )
                         yield usage_chunk
                         xlogger.debug(
@@ -1182,6 +1174,9 @@ async def stream_generate_chat_completion(
 
     except ContextLengthExceededError as exc:
         yield get_context_length_generator_error(str(exc))
+
+    except IncompleteToolCallError as exc:
+        yield json.dumps(exc.content())
 
     except GrammarParseError as exc:
         yield get_generator_error(str(exc), exc_info=False)
@@ -1262,6 +1257,9 @@ async def generate_chat_completion(
     except ContextLengthExceededError as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message
         raise ContextLengthHTTPException(error_message) from exc
+
+    except IncompleteToolCallError:
+        raise
 
     except GrammarParseError as exc:
         error_message = handle_request_error(str(exc), exc_info=False).error.message

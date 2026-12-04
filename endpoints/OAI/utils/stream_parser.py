@@ -215,6 +215,10 @@ class ChannelStreamParser:
         raise NotImplementedError
 
     @property
+    def tool_message_end(self) -> str:
+        return self._TOOL_END
+
+    @property
     def structural_tokens(self) -> List[str]:
         return self._TOKENS
 

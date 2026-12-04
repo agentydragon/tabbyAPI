@@ -1,6 +1,7 @@
 """Tool call processing utilities for OAI server."""
 
 import inspect
+import json
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Callable, List, Optional
@@ -295,3 +296,45 @@ def parse_toolcalls(
             details=f"(format={tool_format}): {e}",
         )
         return []
+
+
+def parse_complete_tool_calls(
+    text: str, tool_format: str, param_types: dict, message_end: Optional[str] = None
+) -> list[ToolCall]:
+    """Every outer frame must parse. A valid prefix cannot commit a broken batch."""
+    parser = _get_parser(tool_format)
+    if not parser:
+        return []
+    start, end = parser.TOOLCALL_START, parser.TOOLCALL_END or message_end
+    if end:
+        # Tool-channel text retains the original tags; whitespace or prose
+        # between frames has already been routed to the content channel.
+        frames = (part + end for part in text.split(end)[:-1])
+        if not text.endswith(end):
+            return []
+    elif start:
+        # Mistral has no closing tag: the next opener or EOS ends a call.
+        if not text.startswith(start):
+            return []
+        frames = (start + part for part in text[len(start) :].split(start))
+    else:
+        frames = [text]
+
+    result = []
+    for frame in frames:
+        if start and not frame.startswith(start):
+            return []
+        if hasattr(parser, "parse_complete_frame"):
+            calls = parser.parse_complete_frame(frame, param_types)
+        else:
+            calls = parse_toolcalls(frame, tool_format, param_types)
+        if not calls:
+            return []
+        for call in calls:
+            try:
+                if not isinstance(json.loads(call.function.arguments), dict):
+                    return []
+            except ValueError:
+                return []
+        result.extend(calls)
+    return result
