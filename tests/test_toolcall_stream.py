@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from endpoints.OAI.utils import toolcall_stream as tcs
-from endpoints.OAI.utils.stream_parser import TOOL, TagStreamParser
+from endpoints.OAI.utils.stream_parser import TagStreamParser, ToolCallDeltas
 from endpoints.OAI.utils.toolcall_formats import qwen3_coder
 from endpoints.OAI.utils.toolcall_formats.qwen3_coder import QwenToolCallParser
 from endpoints.OAI.utils.toolcall_stream import _is_streamable
@@ -39,10 +39,8 @@ def expected_untyped(params):
 
 def assemble(case_text, rng, chunker="random", byte_budget=None):
     """
-    Route full model output (reasoning + tool text) through TagStreamParser,
-    feed TOOL events to the delta streamer in small chunks, and return the
-    streamer, the TOOL-channel text it consumed and the
-    delta frames the streamer produced.
+    Route reasoning and tool text through the turn parser. Collect the tool-call
+    fragments from each incoming chunk as the response collector does.
 
     byte_budget aborts a run that emits more argument bytes than the input
     could ever account for: a streamer that loses track of what it already
@@ -50,35 +48,30 @@ def assemble(case_text, rng, chunker="random", byte_budget=None):
     would otherwise show up as a hung test rather than a failed one.
     """
 
+    streamer = QwenToolCallParser()
     parser = TagStreamParser(
         reasoning_start=RS,
         reasoning_end=RE,
         tool_start=TC_S,
         tool_end=TC_E,
         start_in_reasoning=True,
+        consume_tool_frame=streamer.consume_frame,
     )
-    streamer = QwenToolCallParser()
-    tool_text = ""
     frames = []
 
     emitted_bytes = 0
 
     def take(piece):
-        nonlocal emitted_bytes, tool_text
-        for channel, sub in piece:
-            if channel == TOOL:
-                tool_text += sub
-                frame = streamer.feed(sub)
-                if frame:
-                    frames.append(frame)
-                    emitted_bytes += sum(
-                        len(d.get("function", {}).get("arguments", "")) for d in frame
-                    )
-                    if byte_budget is not None and emitted_bytes > byte_budget:
-                        raise AssertionError(
-                            f"streamer emitted {emitted_bytes} bytes for "
-                            f"{len(case_text)} bytes of input (budget {byte_budget})"
-                        )
+        nonlocal emitted_bytes
+        frame = [d for event in piece if isinstance(event, ToolCallDeltas) for d in event.fragments]
+        if frame:
+            frames.append(frame)
+            emitted_bytes += sum(len(d["function"]["arguments"]) for d in frame)
+            if byte_budget is not None and emitted_bytes > byte_budget:
+                raise AssertionError(
+                    f"streamer emitted {emitted_bytes} bytes for "
+                    f"{len(case_text)} bytes of input (budget {byte_budget})"
+                )
 
     text = REASONING + case_text
     pos = 0
@@ -94,7 +87,7 @@ def assemble(case_text, rng, chunker="random", byte_budget=None):
         take(parser.feed(piece))
     take(parser.finish())
 
-    return streamer, tool_text, frames
+    return streamer, frames
 
 
 class ToolCallContractMixin:
@@ -112,7 +105,7 @@ class ToolCallContractMixin:
         reference = None
         for chunker in ("random", "tiny", "whole"):
             with self.subTest(chunker=chunker):
-                parser, _, frames = assemble(case_text, self.rng, chunker, byte_budget=budget)
+                parser, frames = assemble(case_text, self.rng, chunker, byte_budget=budget)
                 calls = parser.finish()
                 self.assertEqual(len(calls), expect_calls)
                 actual = [(c.function.name, c.function.arguments) for c in calls]
@@ -128,7 +121,7 @@ class ToolCallContractMixin:
     def assert_invalid(self, case_text):
         for chunker in ("random", "tiny", "whole"):
             with self.subTest(chunker=chunker):
-                parser, _, frames = assemble(case_text, self.rng, chunker)
+                parser, frames = assemble(case_text, self.rng, chunker)
                 self.assert_frame_shape(frames)
                 self.assertEqual(parser.finish(), [])
 
@@ -260,14 +253,12 @@ class QwenToolCallDeltaStreamerTests(ToolCallContractMixin, unittest.TestCase):
         self.assert_matches(func("echo", [("s", "\n  leading and trailing  \n")]), expect_calls=1)
 
     def test_bare_unwrapped_call(self):
-        # without the wrapper the channel parser never routes to the tool
-        # channel, so both the streamer and full_tool stay empty (upstream
-        # limitation: stream detection relies on the wrapper tag)
-        streamer, tool_text, _frames = assemble(
+        # Only the wrapper starts a tool call in assistant text.
+        streamer, frames = assemble(
             func("get_weather", [("city", "\nOslo\n")], wrapped=False), self.rng
         )
         self.assertEqual(streamer.finish(), [])
-        self.assertEqual(tool_text, "")
+        self.assertEqual(frames, [])
 
     def test_duplicate_param_keys(self):
         self.assert_matches(
@@ -325,10 +316,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(TC_E, qwen3_coder.TOOLCALL_END)
 
     def test_fixture_text_reaches_the_tool_channel(self):
-        _streamer, tool_text, frames = assemble(
-            func("get_weather", [("city", "\nOslo\n")]), random.Random(0)
-        )
-        self.assertIn(LT + "function=get_weather" + GT, tool_text)
+        streamer, frames = assemble(func("get_weather", [("city", "\nOslo\n")]), random.Random(0))
+        self.assertEqual(streamer.finish()[0].function.name, "get_weather")
         self.assertTrue(frames)
 
 
@@ -476,10 +465,10 @@ class IsStreamableTests(unittest.TestCase):
             with self.subTest(value=value):
                 rng = random.Random(99)
                 case = func("f", [("k", "\n" + value + "\n")])
-                streamer, tool_text, _frames = assemble(case, rng, "tiny")
+                streamer, _ = assemble(case, rng, "tiny")
                 expected = [
                     (c.function.name, c.function.arguments)
-                    for c in qwen3_coder.parse_toolcalls(tool_text)
+                    for c in qwen3_coder.parse_toolcalls(case)
                 ]
                 self.assertEqual(len(expected), 1)
                 self.assertEqual(
@@ -496,7 +485,7 @@ class FrameMergeTests(unittest.TestCase):
             + func("b", [("y", "\ntwo\n")])
             + func("c", [("z", "\nthree\n")])
         )
-        _streamer, _tool_text, frames = assemble(case, random.Random(3), "whole")
+        _streamer, frames = assemble(case, random.Random(3), "whole")
         self.assertEqual(len(frames), 1, "whole text must arrive as one frame")
         frame = frames[0]
         self.assertEqual([d["index"] for d in frame], [0, 1, 2])
@@ -608,11 +597,11 @@ class FuzzHardeningTests(ToolCallContractMixin, unittest.TestCase):
         # 100 KB of text in one value: fragment count and assembly sanity
         big = ("long text with spaces and \u4f60\u597d\n" * 4000)[:100_000]
         case = func("write", [("content", "\n" + big + "\n")])
-        streamer, tool_text, frames = assemble(
+        streamer, frames = assemble(
             case, random.Random(5), "random", byte_budget=2 * len(case)
         )  # few escapes in this value: a tight budget is meaningful here
         expected = [
-            (c.function.name, c.function.arguments) for c in qwen3_coder.parse_toolcalls(tool_text)
+            (c.function.name, c.function.arguments) for c in qwen3_coder.parse_toolcalls(case)
         ]
         self.assertEqual(
             [(c.function.name, c.function.arguments) for c in streamer.finish()], expected
