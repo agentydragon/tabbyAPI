@@ -31,6 +31,18 @@ class FormatSignature:
     structured: bool = False
 
 
+def complete_matches(pattern: re.Pattern, text: str):
+    """Yield adjacent matches separated only by whitespace. Reject any unconsumed text."""
+    pos = 0
+    for match in pattern.finditer(text):
+        if text[pos : match.start()].strip():
+            raise ValueError("Unexpected text before a complete tool-call element")
+        yield match
+        pos = match.end()
+    if text[pos:].strip():
+        raise ValueError("Incomplete tool-call element")
+
+
 # Markdown code fence patterns
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*", re.MULTILINE)
 CODE_FENCE_END_RE = re.compile(r"\s*```\s*$", re.MULTILINE)

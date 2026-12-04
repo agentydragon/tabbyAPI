@@ -2,7 +2,11 @@ import re
 import json
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, coerce_param_value
+from endpoints.OAI.utils.toolcall_formats.common import (
+    FormatSignature,
+    coerce_param_value,
+    complete_matches,
+)
 
 """
 Qwen3.5 / Qwen3-Coder - pseudo-XML syntax
@@ -46,30 +50,21 @@ def strip_parameter_delimiters(value: str) -> str:
 
 
 def parse_toolcalls(text: str, param_types=None, *, complete=False) -> list[ToolCall]:
-    # If there are outer <tool_call> wrappers, unwrap them; otherwise use the whole text
-    segments: list[tuple[str, str]] = []  # (raw, inner)
-    outer_matches = list(_OUTER.finditer(text))
-    if outer_matches:
-        is_wrapped = False
-        for m in outer_matches:
-            segments.append((m.group(0), m.group(1)))
-    else:
-        # No outer wrapper — look for bare <function=...> blocks
-        is_wrapped = True
-        segments = [(text, text)]
-
+    matches = complete_matches if complete else re.Pattern.finditer
+    outer = list(matches(_OUTER, text))
+    # The standalone parser also accepts bare function blocks.
+    blocks = [m.group(1) for m in outer] if outer else [text]
     results = []
-    for _, inner in segments:
-        if complete and _FUNC.sub("", inner).strip():
+    for inner in blocks:
+        functions = list(matches(_FUNC, inner))
+        if complete and not functions:
             return []
-        for fm in _FUNC.finditer(inner):
+        for fm in functions:
             func_name = fm.group(1)
             func_body = fm.group(2)
-            if complete and _PARAM.sub("", func_body).strip():
-                return []
             declared = (param_types or {}).get(func_name, {})
             args: dict[str, any] = {}
-            for pm in _PARAM.finditer(func_body):
+            for pm in matches(_PARAM, func_body):
                 key = pm.group(1).strip()
                 value = pm.group(2)
                 kind = declared.get(key)
@@ -83,10 +78,10 @@ def parse_toolcalls(text: str, param_types=None, *, complete=False) -> list[Tool
 
     xlogger.debug(
         f"qwen3_coder: Parsed {len(results)} tool calls",
-        {"raw_text": text, "results": results, "is_wrapped": is_wrapped},
+        {"raw_text": text, "results": results},
     )
     return results
 
 
-def parse_complete_frame(text, param_types):
+def parse_complete_toolcalls(text, param_types):
     return parse_toolcalls(text, param_types, complete=True)

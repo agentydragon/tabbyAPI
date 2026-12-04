@@ -301,40 +301,33 @@ def parse_toolcalls(
 def parse_complete_tool_calls(
     text: str, tool_format: str, param_types: dict, message_end: Optional[str] = None
 ) -> list[ToolCall]:
-    """Every outer frame must parse. A valid prefix cannot commit a broken batch."""
+    """Let the format decide whether it consumed a complete batch."""
     parser = _get_parser(tool_format)
     if not parser:
         return []
-    start, end = parser.TOOLCALL_START, parser.TOOLCALL_END or message_end
+    parse_complete = getattr(parser, "parse_complete_toolcalls", None)
+    # The channel parser emits one normalized terminator per tool message.
+    # For other formats with no strict batch parser, validate each tagged frame
+    # independently. A stop-delimited format owns its entire input.
+    end = message_end or (parser.TOOLCALL_END if parse_complete is None else None)
     if end:
-        # Tool-channel text retains the original tags; whitespace or prose
-        # between frames has already been routed to the content channel.
-        frames = (part + end for part in text.split(end)[:-1])
         if not text.endswith(end):
             return []
-    elif start:
-        # Mistral has no closing tag: the next opener or EOS ends a call.
-        if not text.startswith(start):
-            return []
-        frames = (start + part for part in text[len(start) :].split(start))
+        frames = (part + end for part in text[: -len(end)].split(end))
     else:
-        frames = [text]
-
+        frames = (text,)
     result = []
-    for frame in frames:
-        if start and not frame.startswith(start):
-            return []
-        if hasattr(parser, "parse_complete_frame"):
-            calls = parser.parse_complete_frame(frame, param_types)
-        else:
-            calls = parse_toolcalls(frame, tool_format, param_types)
-        if not calls:
-            return []
-        for call in calls:
-            try:
-                if not isinstance(json.loads(call.function.arguments), dict):
-                    return []
-            except ValueError:
+    try:
+        for frame in frames:
+            if parse_complete:
+                calls = parse_complete(frame, param_types)
+            else:
+                calls = parse_toolcalls(frame, tool_format, param_types)
+            if not calls or any(
+                not isinstance(json.loads(call.function.arguments), dict) for call in calls
+            ):
                 return []
-        result.extend(calls)
+            result.extend(calls)
+    except ValueError:
+        return []
     return result

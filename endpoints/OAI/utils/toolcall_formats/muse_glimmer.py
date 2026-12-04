@@ -3,7 +3,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 Muse Glimmer - structural message format with ATEM tool call syntax
@@ -39,6 +39,7 @@ DETECT = FormatSignature(
 )
 
 _INVOKE_OPEN = re.compile(r'<atem:invoke name="([^"]+)">')
+_COMPLETE_INVOKE = re.compile(_INVOKE_OPEN.pattern + r"(.*?)</atem:invoke>", re.DOTALL)
 _PARAM = re.compile(r'<atem:parameter name="([^"]+)">(.*?)</atem:parameter>', re.DOTALL)
 
 
@@ -87,4 +88,22 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         f"muse_glimmer: Parsed {len(results)} tool calls",
         {"raw_text": text, "results": results},
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    _, opener, body = text.partition("<|message|>")
+    if not opener:
+        return []
+    body = body.removesuffix("<|eom|>").strip()
+    if body.startswith("<atem:function_calls>"):
+        if not body.endswith("</atem:function_calls>"):
+            return []
+        body = body[len("<atem:function_calls>") : -len("</atem:function_calls>")]
+    results = []
+    for match in complete_matches(_COMPLETE_INVOKE, body):
+        args = {pm[1]: _coerce_param_value(pm[2]) for pm in complete_matches(_PARAM, match[2])}
+        results.append(
+            ToolCall(function=Tool(name=match[1], arguments=json.dumps(args, ensure_ascii=False)))
+        )
     return results

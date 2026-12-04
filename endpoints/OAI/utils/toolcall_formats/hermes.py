@@ -3,7 +3,7 @@ import re
 
 from common.logger import xlogger
 from endpoints.OAI.types.tools import ToolCall, Tool
-from endpoints.OAI.utils.toolcall_formats.common import FormatSignature
+from endpoints.OAI.utils.toolcall_formats.common import FormatSignature, complete_matches
 
 """
 Hermes-style JSON tool calls: Qwen2.5 / Qwen3 (original), SmolLM3, Nous Hermes
@@ -81,4 +81,30 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
     xlogger.debug(
         f"hermes: Parsed {len(results)} tool calls", {"raw_text": text, "results": results}
     )
+    return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    results = []
+    for match in complete_matches(_OUTER, text):
+        block = match.group(1).strip()
+        # Preserve the fenced JSON some Hermes models emit.
+        if block.startswith("```"):
+            fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", block, re.DOTALL)
+            if not fenced:
+                return []
+            block = fenced.group(1)
+        call = json.loads(block)
+        if not isinstance(call, dict) or not isinstance(call.get("name"), str) or not call["name"]:
+            return []
+        args = call.get("arguments", call.get("parameters", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        if not isinstance(args, dict):
+            return []
+        results.append(
+            ToolCall(
+                function=Tool(name=call["name"], arguments=json.dumps(args, ensure_ascii=False))
+            )
+        )
     return results

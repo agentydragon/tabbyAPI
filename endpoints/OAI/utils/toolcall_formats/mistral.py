@@ -77,3 +77,24 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         {"raw_text": text, "results": results},
     )
     return results
+
+
+def parse_complete_toolcalls(text, param_types):
+    # Decode one JSON value to find the next call. A marker can occur inside a string.
+    header = re.compile(r"\[TOOL_CALLS]\s*(\S+?)\s*\[ARGS]\s*")
+    decoder = json.JSONDecoder()
+    results = []
+    pos = 0
+    while pos < len(text):
+        match = header.match(text, pos)
+        if not match:
+            return []
+        args, pos = decoder.raw_decode(text, match.end())
+        if not isinstance(args, dict):
+            return []
+        results.append(
+            ToolCall(function=Tool(name=match[1], arguments=json.dumps(args, ensure_ascii=False)))
+        )
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return results

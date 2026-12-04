@@ -219,6 +219,80 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                                 (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
                             )
 
+    async def test_incomplete_native_syntax_never_commits_a_recovered_call(self):
+        for fmt, text in [
+            (
+                "muse_glimmer",
+                "<|start|>assistant to=tool.x<|message|><atem:function_calls>"
+                '<atem:invoke name="x"><atem:parameter name="city">Par',
+            ),
+            (
+                "deepseek_v4",
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="first"></｜DSML｜invoke>'
+                '<｜DSML｜invoke name="unfinished"></｜DSML｜tool_calls>',
+            ),
+            ("hermes", '<tool_call>{"name":"x","arguments":{}} broken {</tool_call>'),
+        ]:
+            for stream in (False, True):
+                with self.subTest(fmt=fmt, stream=stream):
+                    mc = make_mc(
+                        pieces(text),
+                        eos_reason="stop_token",
+                        tool_format=fmt,
+                        muse_glimmer=fmt == "muse_glimmer",
+                        stop_str="<|eot|>" if fmt == "muse_glimmer" else None,
+                    )
+                    frames, result = await run_collector(mc, make_request(), streaming=stream)
+                    self.assertIsInstance(frames[-1] if stream else result, IncompleteToolCallError)
+
+    async def test_native_call_controls(self):
+        for fmt, text, stop in [
+            ("hermes", '<tool_call>{"name":"f","arguments":{"x":1}}</tool_call>', None),
+            (
+                "muse_glimmer",
+                "<|start|>assistant to=f<|message|><atem:function_calls>"
+                '<atem:invoke name="f"><atem:parameter name="x">1</atem:parameter>'
+                "</atem:invoke></atem:function_calls>",
+                "<|eot|>",
+            ),
+            (
+                "deepseek_v4",
+                '<｜DSML｜tool_calls><｜DSML｜invoke name="f">'
+                '<｜DSML｜parameter name="x" string="false">1</｜DSML｜parameter>'
+                "</｜DSML｜invoke></｜DSML｜tool_calls>",
+                None,
+            ),
+        ]:
+            with self.subTest(fmt=fmt):
+                mc = make_mc(
+                    pieces(text), tool_format=fmt, muse_glimmer=fmt == "muse_glimmer", stop_str=stop
+                )
+                _, result = await run_collector(mc, make_request(), streaming=False)
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                (call,) = result["tool_calls"]
+                self.assertEqual(
+                    (call["function"]["name"], json.loads(call["function"]["arguments"])),
+                    ("f", {"x": 1}),
+                )
+
+    async def test_mistral_marker_in_argument(self):
+        args = {"city": "[TOOL_CALLS]"}
+        for fmt, text in [
+            (
+                "mistral_old",
+                "[TOOL_CALLS]" + json.dumps([{"name": "get_weather", "arguments": args}]),
+            ),
+            ("mistral", "[TOOL_CALLS]get_weather[ARGS]" + json.dumps(args)),
+        ]:
+            for stream in (False, True):
+                with self.subTest(fmt=fmt, stream=stream):
+                    mc = make_mc(pieces(text), tool_format=fmt)
+                    frames, result = await run_collector(mc, make_request(), streaming=stream)
+                    choice = frames[-1] if stream else result
+                    self.assertEqual(choice["finish_reason"], "tool_calls")
+                    (call,) = choice["delta_tool_calls" if stream else "tool_calls"]
+                    self.assertEqual(json.loads(call["function"]["arguments"]), args)
+
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")
         frames, _ = await run_collector(mc, make_request())
