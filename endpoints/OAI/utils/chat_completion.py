@@ -49,6 +49,7 @@ from endpoints.OAI.utils.stream_parser import (
     HarmonyStreamParser,
     InklingStreamParser,
     TagStreamParser,
+    ToolCallDeltas,
 )
 from endpoints.OAI.utils.tools import (
     get_toolcall_tags,
@@ -830,24 +831,20 @@ async def _chat_stream_collector(
     if params.continue_final_message:
         initial_channel = REASONING if start_in_reasoning_mode else CONTENT
 
+    param_types = param_types_from_tools(params.tools)
+    tool_parser = None
     if mc.harmony:
         # Harmony messages carry their own channel structure, superseding the
         # reasoning and tool format settings
         tool_format = "harmony"
-        use_think = False
-        use_tool = False
         parser = HarmonyStreamParser(initial_channel)
     elif mc.muse_glimmer:
         # Same for Muse Glimmer, with recipients in place of channels
         tool_format = "muse_glimmer"
-        use_think = False
-        use_tool = False
         parser = GlimmerStreamParser(initial_channel)
     elif mc.inkling:
         # And for Inkling, whose messages are typed by their opening token
         tool_format = "inkling"
-        use_think = False
-        use_tool = False
         parser = InklingStreamParser(initial_channel)
     else:
         tool_format = mc.tool_format
@@ -856,6 +853,7 @@ async def _chat_stream_collector(
 
         use_think = mc.reasoning and bool(mc.reasoning_start_token)
 
+        tool_parser = make_incremental_tool_parser(tool_format, param_types) if use_tool else None
         parser = TagStreamParser(
             reasoning_start=mc.reasoning_start_token if use_think else None,
             reasoning_end=mc.reasoning_end_token if use_think else None,
@@ -863,10 +861,8 @@ async def _chat_stream_collector(
             tool_end=t_tool_end if use_tool else None,
             start_in_reasoning=start_in_reasoning_mode,
             tool_calls_in_reasoning=mc.tool_calls_in_reasoning and not constrain_calls,
+            consume_tool_frame=tool_parser.consume_frame if tool_parser else None,
         )
-
-    param_types = param_types_from_tools(params.tools)
-    tool_parser = make_incremental_tool_parser(tool_format, param_types) if use_tool else None
 
     # Reasoning budget: when the reasoning phase exceeds the budget, force
     # end-of-reasoning tokens into the output stream so the model answers
@@ -962,7 +958,12 @@ async def _chat_stream_collector(
             delta_reasoning = ""
             delta_content = ""
             tool_deltas: list = []
-            for channel, sub in events:
+            for event in events:
+                if isinstance(event, ToolCallDeltas):
+                    saw_tool = True
+                    tool_deltas.extend(event.fragments)
+                    continue
+                channel, sub = event
                 if channel == REASONING:
                     delta_reasoning += sub
                     full_reasoning += sub
@@ -974,10 +975,7 @@ async def _chat_stream_collector(
                     full_content += sub
                 else:
                     saw_tool = True
-                    if tool_parser is None:
-                        full_tool += sub
-                    else:
-                        tool_deltas.extend(tool_parser.feed(sub))
+                    full_tool += sub
 
             if parser.in_reasoning != phase_applied and not finish_reason:
                 # Retried on the next chunk if the backend can't switch yet

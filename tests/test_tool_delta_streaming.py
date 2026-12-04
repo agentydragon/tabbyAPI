@@ -185,6 +185,36 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                     [json.loads(arg) for arg in arguments], [{"city": CITY}, {"city": "Tokyo"}]
                 )
 
+    async def test_reasoning_markers_are_literal_inside_qwen_arguments(self):
+        value = "a<think>b</think>c"
+        turn = "<think>plan</think>" + tool_text().replace(CITY, value) + "done"
+        args = json.dumps({"city": value})
+        for split in range(len(turn) + 1):
+            with self.subTest(split=split):
+                chunks = [turn[:split], turn[split:]]
+                mc = make_mc(
+                    chunks, reasoning_start_token="<think>", reasoning_end_token="</think>"
+                )
+                frames, _ = await run_collector(mc, make_request())
+                _, result = await run_collector(mc, make_request(), streaming=False)
+                self.assertEqual(result["finish_reason"], "tool_calls")
+                self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+                self.assertEqual(result["reasoning_content"], "plan")
+                self.assertEqual(result["content"], "done")
+                self.assertEqual(result["tool_calls"][0]["function"]["arguments"], args)
+                self.assertEqual(
+                    "".join(f.get("delta_reasoning_content", "") for f in frames), "plan"
+                )
+                self.assertEqual("".join(f.get("delta_content", "") for f in frames), "done")
+                self.assertEqual(
+                    "".join(
+                        d["function"]["arguments"]
+                        for f in frames
+                        for d in f.get("delta_tool_calls") or []
+                    ),
+                    args,
+                )
+
     async def test_valid_first_call_cannot_hide_truncated_second(self):
         for fmt, first, partial in [
             ("qwen3_coder", tool_text(), tool_text().split("</parameter>")[0]),
@@ -383,7 +413,7 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(frames[-1]["finish_reason"], "stop")
 
     async def test_glimmer_backend_unaffected(self):
-        # regression: the muse_glimmer branch must define use_tool as well
+        # A plain answer can finish without entering a tool message.
         chunks = ["hello there"]
         mc = make_mc(chunks, muse_glimmer=True)
 
@@ -393,7 +423,6 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse([f for f in frames if f.get("delta_tool_calls")])
 
     async def test_harmony_backend_unaffected(self):
-        # regression: harmony/glimmer branches must define use_tool
         chunks = ["hello there"]
         mc = make_mc(chunks, harmony=True)
 

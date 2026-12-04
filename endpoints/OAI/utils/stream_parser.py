@@ -1,11 +1,20 @@
 """Incremental splitting of generated text into reasoning/content/tool channels."""
 
 import re
-from typing import List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
 
 REASONING = "reasoning"
 CONTENT = "content"
 TOOL = "tool"
+
+
+@dataclass
+class ToolCallDeltas:
+    fragments: list[dict]
+
+
+TurnEvent = tuple[str, str] | ToolCallDeltas
 
 
 def _partial_token_len(
@@ -54,12 +63,14 @@ class TagStreamParser:
         tool_end: Optional[str] = None,
         start_in_reasoning: bool = False,
         tool_calls_in_reasoning: bool = True,
+        consume_tool_frame: Callable[[str], tuple[list[dict], str | None]] | None = None,
     ):
         self.reasoning_start = reasoning_start
         self.reasoning_end = reasoning_end
         self.tool_start = tool_start
         self.tool_end = tool_end
         self.tool_calls_in_reasoning = tool_calls_in_reasoning
+        self._consume_tool_frame = consume_tool_frame
 
         self.in_reasoning = start_in_reasoning
         self.in_tool = False
@@ -87,30 +98,44 @@ class TagStreamParser:
         """True while text is being routed to the content channel."""
         return not self.in_reasoning and not self.in_tool
 
-    def feed(self, text: str) -> List[Tuple[str, str]]:
-        """Consume a chunk of generated text, returning (channel, text) events."""
+    def feed(self, text: str) -> list[TurnEvent]:
+        """Route text spans and emit parsed tool deltas when a native parser is active."""
 
         self.saw_tag = False
-        events = []
+        result: list[TurnEvent] = []
+        spans = []
         self._pending += text
 
         while self._pending:
+            if self.in_tool and self._consume_tool_frame is not None:
+                # The native parser owns everything through the closing wrapper.
+                fragments, remainder = self._consume_tool_frame(self._pending)
+                result.extend(_merge_events(spans))
+                spans.clear()
+                result.append(ToolCallDeltas(fragments))
+                self._pending = remainder or ""
+                if remainder is not None:
+                    self.in_tool = False
+                    self.saw_tag = True
+                continue
+
             match = self._tag_re.search(self._pending) if self._tag_re else None
             if match:
                 i, j = match.span()
-                self._route(self._pending[:i], events)
+                self._route(self._pending[:i], spans)
                 self._pending = self._pending[j:]
-                self._handle_tag(match[0], events)
+                self._handle_tag(match[0], spans)
                 self.saw_tag = True
             else:
                 # Hold back any suffix that is a prefix of a tag
                 hold = self._partial_tag_len()
                 emit_len = len(self._pending) - hold
-                self._route(self._pending[:emit_len], events)
+                self._route(self._pending[:emit_len], spans)
                 self._pending = self._pending[emit_len:]
                 break
 
-        return _merge_events(events)
+        result.extend(_merge_events(spans))
+        return result
 
     def finish(self) -> List[Tuple[str, str]]:
         """Flush held text at the end of generation. Held whitespace is dropped."""
@@ -169,7 +194,11 @@ class TagStreamParser:
                 events.append((REASONING, tag))
                 return
 
-        if tag == self.tool_start:
+        if self._consume_tool_frame is not None:
+            # Include the matched delimiter so the native parser validates the whole frame.
+            self.in_tool = True
+            self._pending = tag + self._pending
+        elif tag == self.tool_start:
             self.in_tool = True
             events.append((TOOL, tag))
         elif tag == self.tool_end:

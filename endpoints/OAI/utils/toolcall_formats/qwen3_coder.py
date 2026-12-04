@@ -61,8 +61,21 @@ class QwenToolCallParser:
 
     def feed(self, text: str) -> list[dict]:
         deltas = []
+        remaining: str | None = text
+        while remaining:
+            fragments, remaining = self.consume_frame(remaining)
+            deltas.extend(fragments)
+        return deltas
+
+    def consume_frame(self, text: str) -> tuple[list[dict], str | None]:
+        """Consume through one wrapper. Return its deltas and any text after it.
+
+        A None remainder means the frame has not closed, including on invalid input.
+        An empty string means the closing delimiter ended exactly at the chunk boundary.
+        """
+        deltas = []
         if self._state == "invalid":
-            return deltas
+            return deltas, None
         self._buf += text
         while self._buf:
             if self._state == "value":
@@ -112,11 +125,13 @@ class QwenToolCallParser:
                 self._state = "after_function"
             elif self._state == "after_function" and tag == TOOLCALL_END:
                 self._state = "outside"
+                remainder, self._buf = self._buf, ""
+                return deltas, remainder
             else:
                 self._state = "invalid"
                 self._buf = ""
                 break
-        return deltas
+        return deltas, None
 
 
 def parse_complete_toolcalls(text, param_types):
