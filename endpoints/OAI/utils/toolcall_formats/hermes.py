@@ -82,3 +82,17 @@ def parse_toolcalls(text: str) -> list[ToolCall]:
         f"hermes: Parsed {len(results)} tool calls", {"raw_text": text, "results": results}
     )
     return results
+
+
+def call_grammar(functions):
+    # Selecting the name also selects its argument schema.
+    rules = ["body: " + " | ".join(f"fn{i}" for i in range(len(functions)))]
+    for i, fn in enumerate(functions):
+        # Compile each argument schema at its own root, so local $ref values resolve there.
+        name = json.dumps(json.dumps(fn.name, ensure_ascii=False))
+        rules.append(
+            rf'fn{i}: "{{" ws "\"name\"" ws ":" ws {name} ws "," ws '
+            rf'"\"arguments\"" ws ":" ws args{i} ws "}}"'
+        )
+        rules.append(f"args{i}: %json " + json.dumps(fn.parameters))
+    return rules

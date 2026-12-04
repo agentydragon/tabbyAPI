@@ -90,3 +90,60 @@ def parse_toolcalls(text: str, param_types=None, *, complete=False) -> list[Tool
 
 def parse_complete_frame(text, param_types):
     return parse_toolcalls(text, param_types, complete=True)
+
+
+def call_grammar(functions):
+    from common.errors import GrammarParseError
+    from endpoints.OAI.utils.toolcall_grammar import excluding
+
+    def tag_name(name):
+        if not re.fullmatch(r"[^<>\s=]+", name):
+            raise GrammarParseError(f"Cannot represent {name!r} as a Qwen tool tag.")
+        return name
+
+    rules = [
+        "body: " + " | ".join(f"fn{i}" for i in range(len(functions))),
+        'raw_param[lazy]: RAW "</parameter>"',
+        "RAW: " + excluding("</parameter>", "</function>", TOOLCALL_START, TOOLCALL_END),
+    ]
+    for i, fn in enumerate(functions):
+        schema = fn.parameters
+        if schema.get("type") != "object" or set(schema) - {
+            "type",
+            "properties",
+            "required",
+            "additionalProperties",
+            "title",
+            "description",
+        }:
+            raise GrammarParseError(f"Unsupported Qwen parameter schema for {fn.name}.")
+        props = schema.get("properties", {})
+        if not isinstance(props, dict) or not isinstance(schema.get("required", []), list):
+            raise GrammarParseError(f"Invalid properties or required keys for {fn.name}.")
+        if not all(isinstance(key, str) for key in schema.get("required", [])):
+            raise GrammarParseError(f"Invalid required key for {fn.name}.")
+        required = set(schema.get("required", []))
+        if not required <= props.keys():
+            raise GrammarParseError(f"Undeclared required parameter for {fn.name}.")
+        fields = []
+        for j, (name, prop) in enumerate(props.items()):
+            key = f"p{i}_{j}"
+            if not isinstance(prop, dict):
+                raise GrammarParseError(f"Unsupported Qwen schema for {name}.")
+            if prop.get("type") == "string":
+                if set(prop) - {"type", "description", "title", "default", "examples"}:
+                    raise GrammarParseError(f"Unsupported constraint on raw string {name}.")
+                value = "raw_param"
+            elif prop.get("type") in ("integer", "number", "boolean", "object", "array", "null"):
+                value = f'v{i}_{j} "</parameter>"'
+                rules.append(f"v{i}_{j}: %json " + json.dumps(prop))
+            else:
+                raise GrammarParseError(f"Qwen parameter {name} needs a single declared type.")
+            rules.append(f"{key}: {json.dumps('<parameter=' + tag_name(name) + '>')} {value} ws")
+            fields.append(key if name in required else key + "?")
+        rules.append(
+            f"fn{i}: {json.dumps('<function=' + tag_name(fn.name) + '>')} ws "
+            + " ".join(fields)
+            + ' "</function>"'
+        )
+    return rules

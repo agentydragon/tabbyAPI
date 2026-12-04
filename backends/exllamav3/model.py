@@ -2583,7 +2583,10 @@ class ExllamaV3Container:
 
         if params.grammar_string:
             grammar_handler.add_grammar_filter(
-                params.grammar_string, self.tokenizer, trigger_token_id=trigger_token_id
+                params.grammar_string,
+                self.tokenizer,
+                trigger_token_id=trigger_token_id,
+                lark=bool(getattr(params, "constrain_tool_calls", False)),
             )
 
         content_banned = list(params.banned_strings or [])

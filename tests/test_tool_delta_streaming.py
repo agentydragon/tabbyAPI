@@ -219,6 +219,23 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                                 (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
                             )
 
+    async def test_constrained_request_reaches_sampling(self):
+        mc = make_mc(pieces(tool_text()), tokenizer=SimpleNamespace(single_id=lambda text: None))
+        original = mc.stream_generate
+        received = []
+
+        async def backend(request_id, prompt, params, *args, **kwargs):
+            received.append(params.grammar_string)
+            async for chunk in original(request_id, prompt, params, *args, **kwargs):
+                yield chunk
+
+        mc.stream_generate = backend
+        params = make_request(constrain_tool_calls=True)
+        frames, _ = await run_collector(mc, params)
+        self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
+        self.assertIn("<function=get_weather>", received[0])
+        self.assertIsNone(params.grammar_string)
+
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")
         frames, _ = await run_collector(mc, make_request())
