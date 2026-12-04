@@ -63,7 +63,7 @@ class TagStreamParser:
         tool_end: Optional[str] = None,
         start_in_reasoning: bool = False,
         tool_calls_in_reasoning: bool = True,
-        consume_tool_frame: Callable[[str], tuple[list[dict], str | None]] | None = None,
+        consume_tool_frame: Callable[[str], tuple[str | list[dict], str | None]] | None = None,
     ):
         self.reasoning_start = reasoning_start
         self.reasoning_end = reasoning_end
@@ -108,11 +108,14 @@ class TagStreamParser:
 
         while self._pending:
             if self.in_tool and self._consume_tool_frame is not None:
-                # The native parser owns everything through the closing wrapper.
-                fragments, remainder = self._consume_tool_frame(self._pending)
-                result.extend(_merge_events(spans))
-                spans.clear()
-                result.append(ToolCallDeltas(fragments))
+                # The format owns everything through the closing wrapper.
+                frame, remainder = self._consume_tool_frame(self._pending)
+                if isinstance(frame, str):
+                    self._route(frame, spans)
+                else:
+                    result.extend(_merge_events(spans))
+                    spans.clear()
+                    result.append(ToolCallDeltas(frame))
                 self._pending = remainder or ""
                 if remainder is not None:
                     self.in_tool = False
@@ -124,8 +127,7 @@ class TagStreamParser:
                 i, j = match.span()
                 self._route(self._pending[:i], spans)
                 self._pending = self._pending[j:]
-                self._handle_tag(match[0], spans)
-                self.saw_tag = True
+                self.saw_tag |= self._handle_tag(match[0], spans)
             else:
                 # Hold back any suffix that is a prefix of a tag
                 hold = self._partial_tag_len()
@@ -170,40 +172,37 @@ class TagStreamParser:
                 self._holding_ws = False
             events.append((CONTENT, text))
 
-    def _handle_tag(self, tag: str, events: list):
-        """
-        Process a state transition. Tool tags are included in the tool channel
-        text; reasoning tags are consumed. No nesting is expected, except tool
-        calls may occur inside reasoning content.
-        """
+    def _handle_tag(self, tag: str, events: list) -> bool:
+        """Route a marker, reporting whether it changed the parser state."""
 
-        if not self.in_tool:
-            if tag == self.reasoning_start:
-                self.in_reasoning = True
-                self._holding_ws = False
-                self._held_ws = ""
-                return
-            if tag == self.reasoning_end:
-                self.in_reasoning = False
-                self._holding_ws = True
-                return
+        if self.in_tool:
+            self._route(tag, events)
+            if tag == self.tool_end:
+                self.in_tool = False
+                return True
+            return False
 
-        if self.in_reasoning and not self.in_tool and not self.tool_calls_in_reasoning:
-            if tag in (self.tool_start, self.tool_end):
-                # Treat tool tags inside reasoning as plain reasoning text
-                events.append((REASONING, tag))
-                return
+        if tag == self.reasoning_start:
+            self.in_reasoning = True
+            self._holding_ws = False
+            self._held_ws = ""
+            return True
+        if tag == self.reasoning_end:
+            self.in_reasoning = False
+            self._holding_ws = True
+            return True
 
-        if self._consume_tool_frame is not None:
-            # Include the matched delimiter so the native parser validates the whole frame.
+        if tag == self.tool_start and (not self.in_reasoning or self.tool_calls_in_reasoning):
             self.in_tool = True
-            self._pending = tag + self._pending
-        elif tag == self.tool_start:
-            self.in_tool = True
-            events.append((TOOL, tag))
-        elif tag == self.tool_end:
-            events.append((TOOL, tag))
-            self.in_tool = False
+            if self._consume_tool_frame is not None:
+                # The native parser consumes the opening marker as part of the frame.
+                self._pending = tag + self._pending
+            else:
+                self._route(tag, events)
+            return True
+
+        self._route(tag, events)
+        return False
 
 
 class ChannelStreamParser:
@@ -224,10 +223,10 @@ class ChannelStreamParser:
     appended to emitted tool messages (_TOOL_END) and the mapping from header
     and opener to channel (_resolve_channel).
 
-    Tool messages are emitted on the tool channel as
-    `{header}{opener}{body}{_TOOL_END}`, to be parsed with the matching tool
-    call format. The token that ends the last message is usually a stop token
-    and never arrives in the text; finish() closes an open tool message.
+    Tool messages retain their header, opener and terminator for validation by
+    the tool format. Valid terminators are normalized to _TOOL_END. The token
+    that ends the last message is usually a stop token and never arrives in
+    the text; finish() closes an open tool message.
     """
 
     _HEADER = "header"
@@ -351,12 +350,14 @@ class ChannelStreamParser:
                 if self._channel == TOOL:
                     events.append((TOOL, self._header + token))
                 self._state = self._BODY
+            elif self.in_tool:
+                self._route(token, events)
             return
 
         # Every other structural token begins a new message header. A stray
         # <|start|> or end token inside a header discards it.
         if self._state == self._BODY and self._channel == TOOL:
-            events.append((TOOL, self._TOOL_END))
+            events.append((TOOL, self._TOOL_END if self.accepts_tool_stop(token) else token))
         self._state = self._HEADER
         self._header = ""
 

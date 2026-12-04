@@ -258,6 +258,13 @@ def make_incremental_tool_parser(tool_format: Optional[str], param_types: Option
     return factory(param_types) if factory else None
 
 
+def make_tool_frame_consumer(tool_format: str, incremental_parser):
+    if incremental_parser:
+        return incremental_parser.consume_frame
+    if ALL_TOOLCALL_FORMATS.get(tool_format) is hermes:
+        return hermes.HermesToolFrame().consume_frame
+
+
 @lru_cache(maxsize=None)
 def _accepts_param_types(parser) -> bool:
     return "param_types" in inspect.signature(parser.parse_toolcalls).parameters

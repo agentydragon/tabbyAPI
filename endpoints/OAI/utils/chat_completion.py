@@ -55,6 +55,7 @@ from endpoints.OAI.utils.stream_parser import (
 from endpoints.OAI.utils.tools import (
     get_toolcall_tags,
     make_incremental_tool_parser,
+    make_tool_frame_consumer,
     parse_complete_tool_calls,
 )
 from endpoints.OAI.utils.toolcall_formats.common import param_types_from_tools
@@ -864,7 +865,9 @@ async def _chat_stream_collector(
             tool_end=t_tool_end if use_tool else None,
             start_in_reasoning=start_in_reasoning_mode,
             tool_calls_in_reasoning=mc.tool_calls_in_reasoning and not constrain_calls,
-            consume_tool_frame=tool_parser.consume_frame if tool_parser else None,
+            consume_tool_frame=make_tool_frame_consumer(tool_format, tool_parser)
+            if use_tool
+            else None,
         )
 
     # Reasoning budget: when the reasoning phase exceeds the budget, force

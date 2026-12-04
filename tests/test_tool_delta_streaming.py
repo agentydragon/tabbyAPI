@@ -417,6 +417,122 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertIsInstance(terminal, IncompleteToolCallError)
 
+    async def test_hermes_json_strings_can_contain_turn_delimiters(self):
+        args = {
+            "city": 'escaped quote " before <think></think></tool_call><tool_call>\\',
+            "nested": [{"</tool_call>": "<think>"}],
+        }
+        frame = TC_S + json.dumps({"name": "get_weather", "arguments": args})
+        prefix = "<think>plan</think>intro"
+        for streaming in (False, True):
+            for size in (1, len(frame) + 100):
+                for consumed in (False, True):
+                    with self.subTest(streaming=streaming, size=size, consumed=consumed):
+                        text = prefix + frame + ("" if consumed else TC_E + "done")
+                        mc = make_mc(
+                            pieces(text, size),
+                            tool_format="qwen3",  # Hermes alias
+                            stop_str=TC_E if consumed else None,
+                            reasoning_start_token="<think>",
+                            reasoning_end_token="</think>",
+                        )
+                        frames, result = await run_collector(mc, make_request(), streaming)
+                        choice = frames[-1] if streaming else result
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        if streaming:
+                            (call,) = choice["delta_tool_calls"]
+                            reasoning = "".join(
+                                f.get("delta_reasoning_content", "") for f in frames
+                            )
+                            content = "".join(f.get("delta_content", "") for f in frames)
+                        else:
+                            (call,) = choice["tool_calls"]
+                            reasoning, content = choice["reasoning_content"], choice["content"]
+                        self.assertEqual(call["function"]["name"], "get_weather")
+                        self.assertEqual(json.loads(call["function"]["arguments"]), args)
+                        self.assertEqual(reasoning, "plan")
+                        self.assertEqual(content, "intro" if consumed else "introdone")
+
+    async def test_lone_tool_close_tag_is_prose(self):
+        prose = f"The closing tag is {TC_E}."
+        for fmt in ("hermes", "qwen3_coder"):
+            for streaming in (False, True):
+                with self.subTest(fmt=fmt, streaming=streaming):
+                    mc = make_mc(pieces(prose, 1), tool_format=fmt)
+                    frames, result = await run_collector(mc, make_request(), streaming)
+                    choice = frames[-1] if streaming else result
+                    self.assertEqual(choice["finish_reason"], "stop")
+                    if streaming:
+                        self.assertFalse(any(f["delta_tool_calls"] for f in frames))
+                        self.assertEqual("".join(f["delta_content"] for f in frames), prose)
+                    else:
+                        self.assertEqual(choice["tool_calls"], [])
+                        self.assertEqual(choice["content"], prose)
+
+    async def test_kimi_keeps_reasoning_delimiters_in_tool_arguments(self):
+        args = {"city": "<think>Paris</think>"}
+        text = (
+            "<|tool_calls_section_begin|>"
+            "<|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>"
+            + json.dumps(args)
+            + "<|tool_call_end|><|tool_calls_section_end|>"
+        )
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                mc = make_mc(
+                    pieces(text, 1),
+                    tool_format="kimi",
+                    reasoning_start_token="<think>",
+                    reasoning_end_token="</think>",
+                )
+                frames, result = await run_collector(mc, make_request(), streaming)
+                choice = frames[-1] if streaming else result
+                self.assertEqual(choice["finish_reason"], "tool_calls")
+                (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                self.assertEqual(json.loads(call["function"]["arguments"]), args)
+
+    async def test_harmony_validates_inline_and_consumed_tool_terminators(self):
+        frame = "<|channel|>commentary to=functions.get_weather<|message|>{}"
+        for terminator in ("<|call|>", "<|return|>", "<|end|>"):
+            for consumed in (False, True):
+                for streaming in (False, True):
+                    with self.subTest(
+                        terminator=terminator, consumed=consumed, streaming=streaming
+                    ):
+                        text = frame + ("" if consumed else terminator)
+                        mc = make_mc(
+                            pieces(text, 1),
+                            harmony=True,
+                            eos_reason="stop_token",
+                            stop_str=terminator if consumed else None,
+                        )
+                        frames, result = await run_collector(mc, make_request(), streaming)
+                        choice = frames[-1] if streaming else result
+                        if terminator == "<|call|>":
+                            self.assertEqual(choice["finish_reason"], "tool_calls")
+                            (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                            self.assertEqual(call["function"]["name"], "get_weather")
+                        else:
+                            self.assertIsInstance(choice, IncompleteToolCallError)
+                            self.assertEqual(choice.eos_reason, "stop_token")
+
+    async def test_harmony_extra_message_opener_remains_in_tool_payload(self):
+        header = "<|channel|>commentary to=functions.get_weather<|message|>"
+        for body in ('{"city":"<|message|>"}', "{}<|message|>"):
+            for streaming in (False, True):
+                with self.subTest(body=body, streaming=streaming):
+                    mc = make_mc(pieces(header + body + "<|call|>", 1), harmony=True)
+                    frames, result = await run_collector(mc, make_request(), streaming)
+                    choice = frames[-1] if streaming else result
+                    if body.endswith("<|message|>"):
+                        self.assertIsInstance(choice, IncompleteToolCallError)
+                    else:
+                        self.assertEqual(choice["finish_reason"], "tool_calls")
+                        (call,) = choice["delta_tool_calls" if streaming else "tool_calls"]
+                        self.assertEqual(
+                            json.loads(call["function"]["arguments"]), json.loads(body)
+                        )
+
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")
         frames, _ = await run_collector(mc, make_request())
