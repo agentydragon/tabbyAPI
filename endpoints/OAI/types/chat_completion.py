@@ -184,9 +184,6 @@ class ChatCompletionRequest(CommonCompletionRequest):
     tools: Optional[List[ToolSpec]] = None
     functions: Optional[List[Dict]] = None
     tool_choice: Optional[Union[Literal["none", "auto", "required"], NamedToolChoice]] = None
-    constrain_tool_calls: bool = Field(
-        default=False, description="Constrain native tool-call syntax during sampling."
-    )
     parallel_tool_calls: Optional[bool] = True
 
     # Chat completions requests do not have a BOS token preference. Backend

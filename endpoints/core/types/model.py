@@ -228,6 +228,7 @@ class ModelLoadRequest(_WarnOnUnknownFields):
     reasoning_end_token: Optional[str] = None
     start_in_reasoning: Optional[str] = None
     tool_calls_in_reasoning: Optional[bool] = None
+    constrain_tool_calls: Optional[bool] = None
     reasoning_budget_tokens: Optional[int] = None
     reasoning_budget_message: Optional[str] = None
     tool_format: Optional[str] = Field(

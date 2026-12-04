@@ -782,6 +782,7 @@ class ExllamaV3Container:
             self.reasoning_end_token,
         )
         self.tool_calls_in_reasoning = kwargs.get("tool_calls_in_reasoning", True)
+        self.constrain_tool_calls = kwargs.get("constrain_tool_calls", False)
 
         # Reasoning budget defaults, overridable per request
         self.reasoning_budget_tokens = kwargs.get("reasoning_budget_tokens")
@@ -1767,6 +1768,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        lark_grammar: Optional[str] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """
         Generates a response iteratively (streaming) for a given prompt.
@@ -1786,6 +1788,7 @@ class ExllamaV3Container:
             channel_parser: The caller's ChannelStreamParser, for a response
                 of headed messages that has yet to reach its content, where
                 grammar filters wait for the first content message.
+            lark_grammar: Optional native tool-call grammar supplied by the chat handler.
             label: Short name for the request in console logs.
             return_logits: Attach the raw logits of each generated position to
                 its chunk ("logits", shape (1, n, vocab)), for callers that read
@@ -1821,6 +1824,7 @@ class ExllamaV3Container:
                 channel_parser=channel_parser,
                 label=label,
                 return_logits=return_logits,
+                lark_grammar=lark_grammar,
             ):
                 yield generation_chunk
         finally:
@@ -2455,6 +2459,7 @@ class ExllamaV3Container:
         channel_parser=None,
         label: Optional[str] = None,
         return_logits: bool = False,
+        lark_grammar: Optional[str] = None,
     ):
         """
         Create generator function for prompt completion.
@@ -2554,7 +2559,8 @@ class ExllamaV3Container:
         # Formats made of headed messages have no such tag, and the filters
         # open on the header of the first content message instead
         trigger_token_id = None
-        constrained = params.json_schema or params.regex_pattern or params.grammar_string
+        grammar_string = lark_grammar or params.grammar_string
+        constrained = params.json_schema or params.regex_pattern or grammar_string
         if constrained and channel_parser:
             grammar_handler.gate = MessageGate(
                 message_token=self.tokenizer.single_id(channel_parser.CONTENT_OPENER),
@@ -2581,12 +2587,12 @@ class ExllamaV3Container:
                 params.regex_pattern, self.tokenizer, trigger_token_id=trigger_token_id
             )
 
-        if params.grammar_string:
+        if grammar_string:
             grammar_handler.add_grammar_filter(
-                params.grammar_string,
+                grammar_string,
                 self.tokenizer,
                 trigger_token_id=trigger_token_id,
-                lark=bool(getattr(params, "constrain_tool_calls", False)),
+                lark=lark_grammar is not None,
             )
 
         content_banned = list(params.banned_strings or [])
@@ -2642,7 +2648,7 @@ class ExllamaV3Container:
             settings.append(("json_schema", True))
         if params.regex_pattern:
             settings.append(("regex_pattern", True))
-        if params.grammar_string:
+        if grammar_string:
             settings.append(("grammar_string", True))
         if params.token_healing:
             settings.append(("token_healing", True))

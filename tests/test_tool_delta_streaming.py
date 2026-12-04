@@ -62,6 +62,7 @@ def make_mc(chunks, finish_reason="stop", eos_reason="eot", stop_str=None, **ove
         reasoning_budget_tokens=None,
         reasoning_budget_message=None,
         tool_calls_in_reasoning=True,
+        constrain_tool_calls=False,
     )
 
     async def stream_generate(*args, **kwargs):
@@ -219,22 +220,36 @@ class StreamingDeltaWiringTests(unittest.IsolatedAsyncioTestCase):
                                 (choice["finish_reason"], choice["eos_reason"]), ("length", eos)
                             )
 
-    async def test_constrained_request_reaches_sampling(self):
-        mc = make_mc(pieces(tool_text()), tokenizer=SimpleNamespace(single_id=lambda text: None))
-        original = mc.stream_generate
-        received = []
+    async def test_model_setting_applies_only_when_request_allows_tools(self):
+        for enabled, request, expected in [
+            (True, make_request(), True),
+            (False, make_request(), False),
+            (True, make_request(tools=[]), False),
+            (True, make_request(tool_choice="none"), False),
+        ]:
+            with self.subTest(
+                enabled=enabled, choice=request.tool_choice, has_tools=bool(request.tools)
+            ):
+                mc = make_mc(
+                    ["hello"],
+                    constrain_tool_calls=enabled,
+                    tokenizer=SimpleNamespace(single_id=lambda text: None),
+                )
+                original = mc.stream_generate
+                received = []
 
-        async def backend(request_id, prompt, params, *args, **kwargs):
-            received.append(params.grammar_string)
-            async for chunk in original(request_id, prompt, params, *args, **kwargs):
-                yield chunk
+                async def backend(*args, lark_grammar, **kwargs):
+                    received.append(lark_grammar)
+                    async for chunk in original(*args, **kwargs):
+                        yield chunk
 
-        mc.stream_generate = backend
-        params = make_request(constrain_tool_calls=True)
-        frames, _ = await run_collector(mc, params)
-        self.assertEqual(frames[-1]["finish_reason"], "tool_calls")
-        self.assertIn("<function=get_weather>", received[0])
-        self.assertIsNone(params.grammar_string)
+                mc.stream_generate = backend
+                frames, _ = await run_collector(mc, request)
+                self.assertEqual(frames[-1]["finish_reason"], "stop")
+                if expected:
+                    self.assertIn("<function=get_weather>", received[0])
+                else:
+                    self.assertEqual(received, [None])
 
     async def test_backend_consumed_closing_tag(self):
         mc = make_mc(pieces(tool_text().removesuffix(TC_E)), stop_str=TC_E, eos_reason="stop_token")
